@@ -8,6 +8,8 @@ mod app;
 pub mod assets;
 mod platform;
 mod runtime;
+mod savefile;
+mod savestore;
 mod screens;
 mod style;
 mod theme;

@@ -36,6 +36,9 @@ screen = { version = "0.2.0", path = "../screen", default-features = false }
 sha2 = "0.11.0"
 serde_json = "1"  # parse `recomp doctor --json` (already in the lockfile via the GUI stack)
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"  # localtime_r for local-time backup stamps (already in the lockfile)
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.17.2"
 

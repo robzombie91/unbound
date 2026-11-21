@@ -16,6 +16,26 @@ pub fn pick_rom() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// File picker for a save to import.
+#[cfg(not(target_os = "android"))]
+pub fn pick_save() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Select a save file to import")
+        .add_filter("Save file", &["sav"])
+        .add_filter("All files", &["*"])
+        .pick_file()
+}
+
+/// "Save as" dialog for exporting a save.
+#[cfg(not(target_os = "android"))]
+pub fn save_as(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export save as")
+        .set_file_name(default_name)
+        .add_filter("Save file", &["sav"])
+        .save_file()
+}
+
 /// Per-user config/state directory (created on first use).
 pub fn config_dir() -> Option<PathBuf> {
     let dir = dirs::config_dir()?.join("gba-recomp");
@@ -259,4 +279,14 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
 #[cfg(target_os = "android")]
 pub fn open_folder(_dir: &Path) -> Result<(), String> {
     Err("opening folders is not available on this platform".into())
+}
+
+#[cfg(target_os = "android")]
+pub fn pick_save() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "android")]
+pub fn save_as(_default_name: &str) -> Option<PathBuf> {
+    None
 }

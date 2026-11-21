@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, CornerRadius, Rect, RichText, Vec2};
 
-use crate::screens::{av::AvScreen, home::HomeScreen, input::InputScreen};
+use crate::screens::{av::AvScreen, home::HomeScreen, input::InputScreen, saves::SavesScreen};
 use crate::style;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ enum Page {
 impl Page {
     /// Only built pages can be opened; the rest are listed, dimmed.
     fn available(self) -> bool {
-        matches!(self, Page::Home | Page::Settings)
+        matches!(self, Page::Home | Page::Saves | Page::Settings)
     }
 
     fn label(self) -> &'static str {
@@ -36,6 +36,7 @@ const PAGES: [Page; 5] = [Page::Home, Page::Saves, Page::Builds, Page::Storage, 
 pub struct LauncherApp {
     page: Page,
     home: HomeScreen,
+    saves: SavesScreen,
     input: InputScreen,
     av: AvScreen,
     /// 0 controller, 1 audio, 2 video.
@@ -50,8 +51,15 @@ impl LauncherApp {
             crate::platform::gamedb_path(),
         );
         Self {
-            page: Page::Home,
+            // GBA_LAUNCHER_PAGE=saves|settings opens that page first (a dev aid
+            // for screenshots and tests); anything else starts on Home.
+            page: match std::env::var("GBA_LAUNCHER_PAGE").as_deref() {
+                Ok("saves") => Page::Saves,
+                Ok("settings") => Page::Settings,
+                _ => Page::Home,
+            },
             home: HomeScreen::new(rt),
+            saves: SavesScreen::new(),
             input: InputScreen::new(),
             av: AvScreen::new(),
             settings_tab: 0,
@@ -92,6 +100,7 @@ impl LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.home.tick(ui.ctx());
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::ZERO, style::BG);
         let nav = Rect::from_min_size(full.min, Vec2::new(200.0, full.height()));
@@ -103,6 +112,11 @@ impl eframe::App for LauncherApp {
             .auto_shrink([false, false])
             .show(&mut inner, |ui| match self.page {
                 Page::Settings => self.settings(ui),
+                Page::Saves => {
+                    let target = self.home.save_target();
+                    let running = self.home.game_running();
+                    self.saves.ui(ui, target, running);
+                }
                 _ => self.home.ui(ui),
             });
     }

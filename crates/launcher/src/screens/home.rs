@@ -109,6 +109,18 @@ impl HomeScreen {
         self.refresh();
     }
 
+    /// The ROM and its save file, as resolved by the runtime's `doctor`.
+    pub fn save_target(&self) -> Option<(PathBuf, PathBuf)> {
+        let Some(Ok(d)) = &self.doctor else { return None };
+        let r = d.rom.as_ref().filter(|r| r.exists && r.valid)?;
+        Some((r.path.clone(), r.save_path.clone()?))
+    }
+
+    /// A game session started from this launcher is alive.
+    pub fn game_running(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.kind == JobKind::Play)
+    }
+
     fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -179,16 +191,20 @@ impl HomeScreen {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    /// Per-frame housekeeping, run whichever page is showing: collect job
+    /// events and doctor answers so no page sees stale state.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         if self.ctx.is_none() {
-            self.ctx = Some(ui.ctx().clone());
+            self.ctx = Some(ctx.clone());
         }
         self.pump();
         // Poll while a check or job is in flight so results show without input.
         if self.doctor_rx.is_some() || self.job.is_some() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
 
+    pub fn ui(&mut self, ui: &mut Ui) {
         // Drag and drop a ROM anywhere on the page.
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
         if let Some(p) = dropped {
