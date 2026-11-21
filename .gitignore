@@ -28,3 +28,19 @@
 *.swp
 .idea/
 .vscode/
+
+# Never commit game content or machine-local game data (this fork)
+*.gba
+*.gbc
+*.ups
+*.ips
+*.bps
+*.sav
+*.srm
+*.labels
+*.iwram
+*.ppm
+/scratch
+/.run
+bios*.bin
+gba_bios*
