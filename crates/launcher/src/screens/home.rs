@@ -27,7 +27,7 @@ pub fn known_title(sha256: &str) -> Option<&'static str> {
     KNOWN.iter().find(|(h, _)| *h == sha256).map(|(_, n)| *n)
 }
 
-enum Phase {
+pub enum Phase {
     Idle,
     /// A build or a play session's first-launch build, with real progress.
     Building { frac: f32, label: String },
@@ -35,10 +35,23 @@ enum Phase {
     Playing,
 }
 
-enum Outcome {
+pub enum Outcome {
     Built { blocks: u64, reused: bool },
     Failed(String),
+    Cancelled,
     GameClosed,
+}
+
+/// What other pages may see of the shared build/play job.
+pub struct JobView<'a> {
+    pub busy: bool,
+    pub kind: Option<JobKind>,
+    pub phase: &'a Phase,
+    pub outcome: Option<&'a Outcome>,
+    pub log: &'a VecDeque<String>,
+    pub elapsed: Option<std::time::Duration>,
+    /// True while the job is alive (elapsed is counting).
+    pub running: bool,
 }
 
 pub struct HomeScreen {
@@ -52,6 +65,12 @@ pub struct HomeScreen {
     phase: Phase,
     outcome: Option<Outcome>,
     log: VecDeque<String>,
+    started: Option<std::time::Instant>,
+    cancelled: bool,
+    /// Wall time of the last finished job.
+    last_elapsed: Option<std::time::Duration>,
+    /// Where the last build's log was saved (or why it was not).
+    pub last_log: Option<Result<PathBuf, String>>,
     show_log: bool,
     notice: Option<String>,
     version_warning: Option<String>,
@@ -72,6 +91,10 @@ impl HomeScreen {
             phase: Phase::Idle,
             outcome: None,
             log: VecDeque::new(),
+            started: None,
+            cancelled: false,
+            last_elapsed: None,
+            last_log: None,
             show_log: false,
             notice: None,
             version_warning: version_warning(),
@@ -121,11 +144,83 @@ impl HomeScreen {
         self.job.as_ref().is_some_and(|j| j.kind == JobKind::Play)
     }
 
+    pub fn runtime(&self) -> Arc<Runtime> {
+        self.rt.clone()
+    }
+
+    pub fn rom_path(&self) -> Option<&Path> {
+        self.rom.as_deref()
+    }
+
+    pub fn doctor_ok(&self) -> Option<&Doctor> {
+        match &self.doctor {
+            Some(Ok(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Stop the running job and everything it started.
+    pub fn cancel_job(&mut self) {
+        if let Some(j) = self.job.as_mut() {
+            self.cancelled = true;
+            j.cancel();
+        }
+    }
+
+    /// Read-only view of the running or last job for other pages.
+    pub fn job_view(&self) -> JobView<'_> {
+        JobView {
+            busy: self.job.is_some(),
+            kind: self.job.as_ref().map(|j| j.kind),
+            phase: &self.phase,
+            outcome: self.outcome.as_ref(),
+            log: &self.log,
+            elapsed: self.started.map(|t| t.elapsed()).or(self.last_elapsed),
+            running: self.started.is_some(),
+        }
+    }
+
+    /// Keep the build's output: `<cache>/build-logs/<rom sha8>.<stamp>.<result>.log`.
+    fn save_build_log(&mut self, kind: JobKind) {
+        let Some(d) = self.doctor_ok() else { return };
+        let sha8 = d.rom.as_ref().map(|r| r.sha256.chars().take(8).collect::<String>()).unwrap_or_else(|| "unknown".into());
+        let dir = d.cache_dir.join("build-logs");
+        let result = match &self.outcome {
+            Some(Outcome::Built { .. }) => "ok",
+            Some(Outcome::Cancelled) => "cancelled",
+            _ => "failed",
+        };
+        let now = crate::savestore::unix_now();
+        let stamp = crate::savestore::local_stamp(now);
+        let elapsed = self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let mut text = format!(
+            "# build log\n# job: {}\n# rom: {}\n# result: {result}\n# finished: {}\n# elapsed: {elapsed:.1} s\n\n",
+            match kind {
+                JobKind::Build { rebuild: true } => "rebuild",
+                JobKind::Build { .. } => "build",
+                JobKind::Play => "play",
+            },
+            self.rom.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            crate::savestore::pretty_stamp(&stamp),
+        );
+        for l in &self.log {
+            text.push_str(l);
+            text.push('\n');
+        }
+        let path = dir.join(format!("{sha8}.{stamp}.{result}.log"));
+        self.last_log = Some(
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(&path, text))
+                .map(|_| path)
+                .map_err(|e| format!("could not save the build log: {e}")),
+        );
+    }
+
     fn busy(&self) -> bool {
         self.job.is_some()
     }
 
-    fn start(&mut self, kind: JobKind) {
+    pub fn start(&mut self, kind: JobKind) {
         let Some(rom) = self.rom.clone() else { return };
         let ctx = self.ctx.clone();
         let wake: Option<Arc<dyn Fn() + Send + Sync>> =
@@ -133,6 +228,9 @@ impl HomeScreen {
         match self.rt.spawn(kind, &rom, wake) {
             Ok(job) => {
                 self.job = Some(job);
+                self.started = Some(std::time::Instant::now());
+                self.cancelled = false;
+                self.last_log = None;
                 self.outcome = None;
                 self.notice = None;
                 self.log.clear();
@@ -167,7 +265,9 @@ impl HomeScreen {
                 }
                 Event::Exited { success, code } => {
                     finished = true;
-                    if !success {
+                    if self.cancelled {
+                        self.outcome = Some(Outcome::Cancelled);
+                    } else if !success {
                         let last = self
                             .log
                             .iter()
@@ -185,7 +285,12 @@ impl HomeScreen {
             }
         }
         if finished {
+            self.last_elapsed = self.started.map(|t| t.elapsed());
+            if kind != JobKind::Play {
+                self.save_build_log(kind);
+            }
             self.job = None;
+            self.started = None;
             self.phase = Phase::Idle;
             self.refresh();
         }
@@ -378,9 +483,7 @@ impl HomeScreen {
             }
             if let Phase::Building { .. } = self.phase {
                 if style::secondary_button(ui, "Cancel", true).clicked() {
-                    if let Some(j) = self.job.as_mut() {
-                        j.kill();
-                    }
+                    self.cancel_job();
                 }
             }
         });
@@ -430,6 +533,10 @@ impl HomeScreen {
                 Some(Outcome::Failed(msg)) => {
                     style::badge(ui, "failed", Tone::Bad);
                     ui.colored_label(style::ERR, msg);
+                }
+                Some(Outcome::Cancelled) => {
+                    style::badge(ui, "cancelled", Tone::Warn);
+                    ui.label(RichText::new("The existing library, if any, was left untouched.").size(12.0).color(MUTED));
                 }
                 Some(Outcome::GameClosed) => {
                     style::badge(ui, "game closed", Tone::Neutral);

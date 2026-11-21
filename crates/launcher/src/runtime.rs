@@ -136,6 +136,161 @@ impl Doctor {
     }
 }
 
+// ---------------------------------------------------------------- builds
+
+/// Facts the runtime recorded when it built a library. Every field is
+/// optional: absent means "never recorded", and the UI says exactly that.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BuildMeta {
+    pub runtime_version: Option<String>,
+    pub started_unix: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub blocks: Option<u64>,
+    pub instructions: Option<u64>,
+    pub units: Option<u64>,
+    pub compiler: Option<String>,
+    pub label_source: Option<String>,
+    pub label_entries: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildEntry {
+    pub path: PathBuf,
+    pub file: String,
+    pub rev: u32,
+    pub sha256: String,
+    pub ewram: bool,
+    pub bios8: Option<String>,
+    pub label_kind: String,
+    pub label_digest: Option<String>,
+    pub size: u64,
+    pub mtime: Option<u64>,
+    pub for_selected_rom: bool,
+    pub selected: bool,
+    /// `selected`, `available`, `superseded` or `obsolete`.
+    pub status: String,
+    /// `None` = not checked.
+    pub compatible: Option<bool>,
+    pub blocks: Option<u64>,
+    pub load_error: Option<String>,
+    /// `None` = nothing was ever recorded for this build.
+    pub meta: Option<BuildMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Intermediate {
+    pub path: PathBuf,
+    pub file: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Usage {
+    pub total: u64,
+    pub libraries: u64,
+    pub intermediates: u64,
+    pub logs: u64,
+    pub obsolete: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildsReport {
+    pub runtime_version: String,
+    pub translation_rev: u32,
+    pub cache: PathBuf,
+    pub logs_dir: PathBuf,
+    pub rom_sha256: Option<String>,
+    pub builds: Vec<BuildEntry>,
+    pub intermediates: Vec<Intermediate>,
+    pub usage: Usage,
+    pub warnings: Vec<String>,
+}
+
+fn opt_s(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_string)
+}
+
+impl BuildsReport {
+    pub fn parse(text: &str) -> Result<BuildsReport, String> {
+        let v: Value =
+            serde_json::from_str(text).map_err(|e| format!("unreadable builds output: {e}"))?;
+        if v["schema"].as_u64() != Some(1) {
+            return Err("this launcher does not understand that recomp's builds output \
+(schema mismatch): rebuild both from the same source"
+                .into());
+        }
+        let builds = v["builds"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|b| BuildEntry {
+                        path: PathBuf::from(s(&b["path"])),
+                        file: s(&b["file"]),
+                        rev: b["rev"].as_u64().unwrap_or(0) as u32,
+                        sha256: s(&b["sha256"]),
+                        ewram: b["ewram"].as_bool().unwrap_or(false),
+                        bios8: opt_s(&b["bios8"]),
+                        label_kind: s(&b["label_kind"]),
+                        label_digest: opt_s(&b["label_digest"]),
+                        size: b["size"].as_u64().unwrap_or(0),
+                        mtime: b["mtime"].as_u64(),
+                        for_selected_rom: b["for_selected_rom"].as_bool().unwrap_or(false),
+                        selected: b["selected"].as_bool().unwrap_or(false),
+                        status: s(&b["status"]),
+                        compatible: b["compatible"].as_bool(),
+                        blocks: b["blocks"].as_u64(),
+                        load_error: opt_s(&b["load_error"]),
+                        meta: b["meta"].is_object().then(|| {
+                            let m = &b["meta"];
+                            BuildMeta {
+                                runtime_version: opt_s(&m["runtime_version"]),
+                                started_unix: m["started_unix"].as_u64(),
+                                duration_ms: m["duration_ms"].as_u64(),
+                                blocks: m["blocks"].as_u64(),
+                                instructions: m["instructions"].as_u64(),
+                                units: m["units"].as_u64(),
+                                compiler: opt_s(&m["compiler"]),
+                                label_source: opt_s(&m["label_source"]),
+                                label_entries: m["label_entries"].as_u64(),
+                            }
+                        }),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let intermediates = v["intermediates"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|i| Intermediate {
+                        path: PathBuf::from(s(&i["path"])),
+                        file: s(&i["file"]),
+                        size: i["size"].as_u64().unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let u = &v["usage"];
+        Ok(BuildsReport {
+            runtime_version: s(&v["recomp_version"]),
+            translation_rev: v["translation_rev"].as_u64().unwrap_or(0) as u32,
+            cache: PathBuf::from(s(&v["cache"])),
+            logs_dir: PathBuf::from(s(&v["logs_dir"])),
+            rom_sha256: opt_s(&v["rom_sha256"]),
+            builds,
+            intermediates,
+            usage: Usage {
+                total: u["total"].as_u64().unwrap_or(0),
+                libraries: u["libraries"].as_u64().unwrap_or(0),
+                intermediates: u["intermediates"].as_u64().unwrap_or(0),
+                logs: u["logs"].as_u64().unwrap_or(0),
+                obsolete: u["obsolete"].as_u64().unwrap_or(0),
+            },
+            warnings: strings(&v["warnings"]),
+        })
+    }
+}
+
 // ---------------------------------------------------------------- jobs
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,15 +382,26 @@ impl Job {
         out
     }
 
-    /// Stop the child (the user's Cancel, or the launcher closing).
-    pub fn kill(&mut self) {
-        let _ = self.child.kill();
+    /// Stop the child and everything it started (the user's Cancel).
+    pub fn cancel(&mut self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: plain signal to our own child's process group.
+            unsafe {
+                libc::killpg(self.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         if !self.exited {
+            self.cancel();
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -285,6 +451,27 @@ impl Runtime {
         Doctor::parse(&String::from_utf8_lossy(&out.stdout))
     }
 
+    /// Every cached library and its facts, from `recomp builds --json`.
+    pub fn builds(&self, rom: Option<&Path>) -> Result<BuildsReport, String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("builds").arg("--json").args(self.common());
+        if let Some(r) = rom {
+            cmd.arg(r);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} builds failed: {}",
+                self.bin.display(),
+                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message")
+            ));
+        }
+        BuildsReport::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
     pub fn spawn(
         &self,
         kind: JobKind,
@@ -309,6 +496,13 @@ impl Runtime {
             }
         }
         cmd.args(self.common()).arg(rom);
+        // Own process group: cancelling stops recomp AND the compilers it
+        // started, not just the parent.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -427,5 +621,77 @@ mod tests {
         let rt = Runtime::new(PathBuf::from("/nonexistent/recomp"), None);
         assert!(rt.doctor(None).is_err());
         assert!(rt.spawn(JobKind::Play, Path::new("/x.gba"), None).is_err());
+    }
+
+    const BUILDS: &str = r#"{"schema":1,"recomp_version":"0.2.0","translation_rev":8,"cache":"/k/gba-recomp","logs_dir":"/k/gba-recomp/build-logs",
+"selected":"/k/gba-recomp/t8/AB-l60b27039.so","rom_sha256":"AB",
+"builds":[
+{"path":"/k/gba-recomp/t7/AB-l11111111.so","file":"AB-l11111111.so","rev":7,"current_rev":false,"sha256":"AB","ewram":false,"bios8":null,"label_kind":"files","label_digest":"11111111","size":4,"mtime":1700000000,"for_selected_rom":true,"selected":false,"status":"obsolete","compatible":false,"blocks":null,"load_error":"built by translation revision 7","meta":null},
+{"path":"/k/gba-recomp/t8/AB-l60b27039.so","file":"AB-l60b27039.so","rev":8,"current_rev":true,"sha256":"AB","ewram":false,"bios8":null,"label_kind":"files","label_digest":"60b27039","size":54753688,"mtime":1795300653,"for_selected_rom":true,"selected":true,"status":"selected","compatible":true,"blocks":165371,"load_error":null,
+ "meta":{"schema":1,"runtime_version":"0.2.0","started_unix":1795300581,"duration_ms":72071,"blocks":165371,"instructions":679328,"units":8,"compiler":"system compiler (/usr/bin/cc)","label_source":"files","label_entries":15439}}],
+"intermediates":[{"path":"/k/gba-recomp/t8/x.building.0.c","file":"x.building.0.c","size":10,"mtime":1}],
+"usage":{"total":54754117,"libraries":54753692,"intermediates":10,"logs":0,"obsolete":4},"warnings":[]}"#;
+
+    #[test]
+    fn parses_builds_report_and_keeps_unrecorded_as_none() {
+        let r = BuildsReport::parse(BUILDS).unwrap();
+        assert_eq!(r.translation_rev, 8);
+        assert_eq!(r.builds.len(), 2);
+        let old = &r.builds[0];
+        assert_eq!((old.status.as_str(), old.compatible, old.meta.is_none()), ("obsolete", Some(false), true));
+        let cur = &r.builds[1];
+        assert!(cur.selected && cur.compatible == Some(true));
+        let m = cur.meta.as_ref().unwrap();
+        assert_eq!((m.duration_ms, m.instructions, m.units), (Some(72071), Some(679328), Some(8)));
+        assert_eq!(r.intermediates.len(), 1);
+        assert_eq!(r.usage.obsolete, 4);
+        // a record with only some fields keeps the rest as None, never zero
+        let partial = BUILDS.replace(r#""duration_ms":72071,"#, "");
+        let m2 = BuildsReport::parse(&partial).unwrap().builds[1].meta.clone().unwrap();
+        assert_eq!(m2.duration_ms, None);
+        assert!(BuildsReport::parse(r#"{"schema":9}"#).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_stops_the_whole_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gbal-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("grandchild.pid");
+        let fake = dir.join("fake-recomp");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho 'STATUS building 5 working'\nwait\n", pidfile.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = Runtime::new(fake, None);
+        let mut job = rt.spawn(JobKind::Build { rebuild: false }, Path::new("/x.gba"), None).unwrap();
+        let mut evs = Vec::new();
+        for _ in 0..300 {
+            evs.extend(job.poll());
+            if pidfile.exists() && evs.iter().any(|e| matches!(e, Event::Progress(..))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let gc: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(gc, 0) }, 0, "grandchild is alive before cancel");
+        job.cancel();
+        for _ in 0..300 {
+            evs.extend(job.poll());
+            if evs.iter().any(|e| matches!(e, Event::Exited { .. })) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // a killed-but-unreaped child can still answer kill(0): check it is gone or a zombie
+        let alive = unsafe { libc::kill(gc, 0) } == 0
+            && std::fs::read_to_string(format!("/proc/{gc}/stat")).map(|s| !s.contains(") Z")).unwrap_or(false);
+        assert!(!alive, "grandchild must die with the group");
+        assert!(matches!(evs.last(), Some(Event::Exited { success: false, .. })));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

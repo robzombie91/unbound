@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, CornerRadius, Rect, RichText, Vec2};
 
-use crate::screens::{av::AvScreen, home::HomeScreen, input::InputScreen, saves::SavesScreen};
+use crate::screens::{av::AvScreen, builds::BuildsScreen, home::HomeScreen, input::InputScreen, saves::SavesScreen};
 use crate::style;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ enum Page {
 impl Page {
     /// Only built pages can be opened; the rest are listed, dimmed.
     fn available(self) -> bool {
-        matches!(self, Page::Home | Page::Saves | Page::Settings)
+        matches!(self, Page::Home | Page::Saves | Page::Builds | Page::Settings)
     }
 
     fn label(self) -> &'static str {
@@ -37,6 +37,7 @@ pub struct LauncherApp {
     page: Page,
     home: HomeScreen,
     saves: SavesScreen,
+    builds: BuildsScreen,
     input: InputScreen,
     av: AvScreen,
     /// 0 controller, 1 audio, 2 video.
@@ -55,11 +56,13 @@ impl LauncherApp {
             // for screenshots and tests); anything else starts on Home.
             page: match std::env::var("GBA_LAUNCHER_PAGE").as_deref() {
                 Ok("saves") => Page::Saves,
+                Ok("builds") => Page::Builds,
                 Ok("settings") => Page::Settings,
                 _ => Page::Home,
             },
             home: HomeScreen::new(rt),
             saves: SavesScreen::new(),
+            builds: BuildsScreen::new(),
             input: InputScreen::new(),
             av: AvScreen::new(),
             settings_tab: 0,
@@ -112,6 +115,7 @@ impl eframe::App for LauncherApp {
             .auto_shrink([false, false])
             .show(&mut inner, |ui| match self.page {
                 Page::Settings => self.settings(ui),
+                Page::Builds => self.builds.ui(ui, &mut self.home),
                 Page::Saves => {
                     let target = self.home.save_target();
                     let running = self.home.game_running();
