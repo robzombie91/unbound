@@ -106,10 +106,11 @@ gba_bios.bin next to the executable, or the user config dir — the launcher's f
 setup installs it); BIOS HLE otherwise. First launch translates the image into the \
 per-user cache (one-time, progress printed); later launches load it instantly. Reads \
 input.cfg/av.cfg from the shared config directory."),
-    ("runc", "recomp runc <rom> [--frames N] [--out img.ppm] [--input file] [--record-labels] [--bios file]", &[
+    ("runc", "recomp runc <rom> [--frames N] [--out img.ppm] [--input file] [--sav file] [--record-labels] [--bios file]", &[
         "--frames N         frames to run (default 600)",
         "--out PATH         write the final frame as a PPM",
         "--input FILE       replay a recorded input script (see play's RECOMP_RECORD_INPUT)",
+        "--sav FILE        load backup media (a save) before boot",
         "--record-labels    record fallback entry points as labels (headless soak runs)",
         "--bios FILE     run a real-BIOS build (loads out/<stem>-bios.<dylib|so|dll>; no BIOS HLE)",
     ], "Run the recompiled output from out/<stem>.<dylib|so|dll> headless (build first); \
@@ -2638,6 +2639,7 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
     let mut out: Option<String> = None;
     let mut input: Option<InputScript> = None;
     let mut bios: Option<Vec<u8>> = None;
+    let mut sav: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -2648,6 +2650,7 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("bad frames: {e}"))?
             }
+            "--sav" => sav = Some(it.next().ok_or("--sav needs a value")?.to_string()),
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.to_string()),
             "--input" => {
                 input = Some(InputScript::load(
@@ -2676,6 +2679,9 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
     println!("loaded {} translated blocks", table.len);
 
     let mut m = make_machine(rom, bios.as_deref());
+    if let Some(p) = &sav {
+        m.bus.load_save_data(&std::fs::read(p).map_err(|e| format!("{p}: {e}"))?);
+    }
     // RECOMP_MP2K=1: arm the HLE shadow under native dispatch — the
     // hook-at-block-boundary path play uses, validated headless here.
     if std::env::var_os("RECOMP_MP2K").is_some() {
