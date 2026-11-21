@@ -135,6 +135,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opener_restores_only_recorded_xdg_values() {
+        use std::ffi::OsString;
+        let env = |k: &str| -> Option<OsString> {
+            match k {
+                "GBA_RECOMP_HOST_XDG_CONFIG_HOME" => Some("".into()), // was unset
+                "GBA_RECOMP_HOST_XDG_DATA_HOME" => Some("/home/u/.mydata".into()),
+                "XDG_CACHE_HOME" => Some("/sandbox/cache".into()), // redirected, no record
+                _ => None,
+            }
+        };
+        let got = opener_env(&env);
+        assert_eq!(
+            got,
+            vec![
+                ("XDG_CONFIG_HOME", None),
+                ("XDG_DATA_HOME", Some(OsString::from("/home/u/.mydata"))),
+            ]
+        );
+        assert!(opener_env(&|_| None).is_empty());
+    }
+
+    #[test]
     fn dev_gamedb_candidate_resolves_workspace_root() {
         let want = Some(PathBuf::from("/home/u/gba-recomp/gamedb.sqlite"));
         // Both debug and release layouts resolve to the same workspace root.
@@ -182,6 +204,30 @@ pub fn pick_rom() -> Option<PathBuf> {
     None
 }
 
+/// XDG base directories a launcher may redirect (portable mode, test
+/// sandboxes). The file manager is a desktop app, not part of the game: with
+/// a redirected `XDG_CONFIG_HOME` Dolphin cannot find the user's
+/// `kdeglobals` and renders unthemed. Whoever redirects records the
+/// original as `GBA_RECOMP_HOST_<VAR>` (empty = it was unset); only those
+/// are restored for the child, every other variable is inherited as is.
+const REDIRECTABLE: [&str; 4] = [
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+];
+
+/// `(name, Some(value) = set it, None = remove it)` for the opener child.
+fn opener_env(get: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    REDIRECTABLE
+        .iter()
+        .filter_map(|name| {
+            let orig = get(&format!("GBA_RECOMP_HOST_{name}"))?;
+            Some((*name, (!orig.is_empty()).then_some(orig)))
+        })
+        .collect()
+}
+
 /// Show a folder in the desktop's file manager (`xdg-open` and friends).
 #[cfg(not(target_os = "android"))]
 pub fn open_folder(dir: &Path) -> Result<(), String> {
@@ -194,6 +240,12 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         "xdg-open"
     };
     let mut cmd = std::process::Command::new(opener);
+    for (name, value) in opener_env(&|k| std::env::var_os(k)) {
+        match value {
+            Some(v) => cmd.env(name, v),
+            None => cmd.env_remove(name),
+        };
+    }
     cmd.arg(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
