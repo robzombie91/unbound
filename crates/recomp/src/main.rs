@@ -2290,7 +2290,7 @@ fn run_frame_native(
         match table.get(key) {
             Some(f) => {
                 // Diagnostic: census of executed IWRAM natives.
-                if std::env::var_os("RECOMP_TRACE_IWRAM").is_some() && key >> 24 == 3 {
+                if key >> 24 == 3 && trace_iwram() {
                     IWRAM_HITS.with(|h| *h.borrow_mut().entry(key).or_insert(0u64) += 1);
                 }
                 f(&RT_API, mptr);
@@ -2397,6 +2397,12 @@ static FALLBACK_COLLECT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// defect the packager needs to hear about, never something to play
 /// through silently at degraded fidelity.
 static NO_INTERP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// RECOMP_TRACE_IWRAM, read once (it was a getenv per native block).
+fn trace_iwram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RECOMP_TRACE_IWRAM").is_some())
+}
 
 fn trace_fallback() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2877,7 +2883,7 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
                 .unwrap_or_default()
         );
     }
-    if std::env::var_os("RECOMP_TRACE_IWRAM").is_some() {
+    if trace_iwram() {
         IWRAM_HITS.with(|h| {
             let mut v: Vec<_> = h.borrow().iter().map(|(&k, &n)| (k, n)).collect();
             v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
