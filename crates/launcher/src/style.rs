@@ -143,13 +143,22 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone) {
         });
 }
 
+/// Muted, left-aligned, fixed-width key column for `kv`-style rows.
+pub fn key(ui: &mut Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(120.0, 18.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(120.0);
+            ui.label(RichText::new(text).size(13.0).color(MUTED));
+        },
+    );
+}
+
 /// `Key   value` line with the key muted and fixed-width.
-pub fn kv(ui: &mut Ui, key: &str, value: impl Into<RichText>) {
+pub fn kv(ui: &mut Ui, label: &str, value: impl Into<RichText>) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [120.0, 18.0],
-            egui::Label::new(RichText::new(key).size(13.0).color(MUTED)),
-        );
+        key(ui, label);
         ui.label(value.into().size(13.0));
     });
 }

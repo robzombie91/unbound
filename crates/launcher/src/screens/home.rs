@@ -184,6 +184,10 @@ impl HomeScreen {
             self.ctx = Some(ui.ctx().clone());
         }
         self.pump();
+        // Poll while a check or job is in flight so results show without input.
+        if self.doctor_rx.is_some() || self.job.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         // Drag and drop a ROM anywhere on the page.
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()));
@@ -322,7 +326,7 @@ impl HomeScreen {
                 }
             }
             ui.horizontal(|ui| {
-                ui.add_sized([120.0, 18.0], egui::Label::new(RichText::new("C compiler").size(13.0).color(MUTED)));
+                style::key(ui, "C compiler");
                 if compiler_ok {
                     ui.label(RichText::new(&d.compiler.description).size(13.0));
                 } else {
@@ -488,7 +492,7 @@ impl HomeScreen {
                         style::badge(ui, "missing", Tone::Bad);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("\u{2715}").color(MUTED)).frame(false)).on_hover_text("Forget").clicked() {
+                        if ui.add(egui::Button::new(RichText::new("Forget").size(12.0).color(MUTED)).frame(false)).on_hover_text("Remove from this list (the file is not touched)").clicked() {
                             forget = Some(p.clone());
                         }
                     });
