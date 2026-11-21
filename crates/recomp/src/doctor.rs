@@ -641,6 +641,11 @@ pub fn cmd_builds(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
 
     const SHA: &str = "7aa25bbf568f7cfcf6ee1cf2e9e6ff637350b3d0705c2375cabb6baa7d9739f7";
 
