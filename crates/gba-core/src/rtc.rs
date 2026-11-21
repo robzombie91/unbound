@@ -40,9 +40,15 @@ const SIGNATURE: &[u8] = b"SIIRTC_V";
 
 /// True if the ROM links the Seiko RTC library — i.e. has the clock chip.
 /// `RECOMP_RTC_OFF` forces this off (escape hatch / A-B diagnostics).
+/// `RECOMP_RTC_FORCE` attaches the clock to a ROM that drives the GPIO port
+/// without the Seiko SDK signature (ROM hacks with their own RTC code);
+/// `RECOMP_RTC_OFF` takes precedence over it.
 pub fn detect(rom: &[u8]) -> bool {
     if std::env::var_os("RECOMP_RTC_OFF").is_some() {
         return false;
+    }
+    if std::env::var_os("RECOMP_RTC_FORCE").is_some() {
+        return true;
     }
     rom.windows(SIGNATURE.len()).any(|w| w == SIGNATURE)
 }
