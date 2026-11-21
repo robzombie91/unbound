@@ -32,7 +32,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use recomp_core::fnv64;
 
 use crate::{
-    apply_av_change, arm_audio_hle, build_gilrs, ensure_native, load_bios_file, load_native,
+    apply_av_change, arm_audio_hle, build_gilrs, ensure_native, load_native,
     make_machine, pad_pressed, print_fallback_census, record_labels, rom_sha256, run_frame_native,
     start_audio, status_line, validate_rom, write_sav, AudioStreams, BlockTable, FALLBACK_COLLECT,
     NO_INTERP, RING_TARGET,
@@ -1191,28 +1191,7 @@ pub fn cmd_play(args: &[String]) -> Result<(), String> {
     // > the launcher-installed image via the shared resolution), BIOS HLE
     // otherwise. An explicit --bios that fails to load is a hard error; a
     // discovered image that fails is loud but non-fatal.
-    let bios: Option<Vec<u8>> = if no_bios {
-        eprintln!("boot: BIOS HLE (--no-bios)");
-        None
-    } else if let Some(p) = &bios_arg {
-        let b = load_bios_file(p)?;
-        eprintln!("boot: real BIOS ({p})");
-        Some(b)
-    } else if let Some(p) = input_config::find_bios() {
-        match load_bios_file(&p) {
-            Ok(b) => {
-                eprintln!("boot: real BIOS ({})", p.display());
-                Some(b)
-            }
-            Err(e) => {
-                eprintln!("DEGRADED: installed BIOS unusable ({e}); using BIOS HLE");
-                None
-            }
-        }
-    } else {
-        eprintln!("boot: BIOS HLE (no BIOS image installed)");
-        None
-    };
+    let bios: Option<Vec<u8>> = crate::resolve_bios(no_bios, bios_arg.as_deref())?;
     if let Some(b) = &bios {
         use sha2::{Digest, Sha256};
         let sha = Sha256::digest(b)

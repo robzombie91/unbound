@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use recomp_core::{analyze, build_library, labels, Compiler, FileLabels, LabelSource};
 
+mod doctor;
 mod packfile;
 mod play;
 
@@ -60,6 +61,8 @@ fn main() -> ExitCode {
         Some("runc") => cmd_runc(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("labels") => cmd_labels(&args[1..]),
+        Some("doctor") => doctor::cmd_doctor(&args[1..]),
+        Some("prepare") => doctor::cmd_prepare(&args[1..]),
         // A packaged binary (manifest beside the executable) plays its
         // pinned title when launched bare — double-click behavior.
         None if packfile::load().is_some() => play::cmd_play(&[]),
@@ -93,6 +96,15 @@ image's sha256) instead of label files; mutually exclusive with --labels",
     ], "Translate a ROM image to a native shared library at out/<stem>.<dylib|so|dll> (host platform). \
 Emits C11 in bounded chunks and compiles them with cc. Label files (<rom>.labels \
 or the recorder's accumulator) contribute extra entry-point seeds automatically."),
+    ("doctor", "recomp doctor [<rom>] [--json] [--bios file] [--no-bios] [--gamedb file]", &[
+        "--json    one JSON object on stdout (schema 1), for frontends",
+    ], "Read-only status: translation revision, C compiler, config/cache paths, and for a ROM its \
+validity, SHA-256, save file and whether a compatible native library is cached (and its block count). \
+Uses play's own cache-key logic, so the answer is what play would do."),
+    ("prepare", "recomp prepare <rom> [--status] [--rebuild] [--bios file] [--no-bios] [--gamedb file]", &[
+        "--status     progress as STATUS lines on stdout; ends with `STATUS ready <blocks> built|reused`",
+        "--rebuild    discard the cached library first",
+    ], "Build (or reuse) the cached native translation, then exit without playing."),
     ("play", "recomp play <rom> [--interp] [--stats] [--status] [--record-labels] [--bios file] [--no-bios]", &[
         "--interp           force the interpreter (skip/ignore native translation)",
         "--stats            print performance readouts (frame time, native vs fallback)",
@@ -251,6 +263,34 @@ fn make_machine(rom: Vec<u8>, bios: Option<&[u8]>) -> Machine {
     match bios {
         Some(b) => Machine::new_with_bios(rom, b),
         None => Machine::new(rom),
+    }
+}
+
+/// BIOS selection shared by `play`, `prepare` and `doctor`: explicit
+/// `--bios` > the installed image > none (BIOS HLE). The choice is part of
+/// the cache key, so every command must resolve it the same way.
+fn resolve_bios(no_bios: bool, bios_arg: Option<&str>) -> Result<Option<Vec<u8>>, String> {
+    if no_bios {
+        eprintln!("boot: BIOS HLE (--no-bios)");
+        Ok(None)
+    } else if let Some(p) = bios_arg {
+        let b = load_bios_file(p)?;
+        eprintln!("boot: real BIOS ({p})");
+        Ok(Some(b))
+    } else if let Some(p) = input_config::find_bios() {
+        match load_bios_file(&p) {
+            Ok(b) => {
+                eprintln!("boot: real BIOS ({})", p.display());
+                Ok(Some(b))
+            }
+            Err(e) => {
+                eprintln!("DEGRADED: installed BIOS unusable ({e}); using BIOS HLE");
+                Ok(None)
+            }
+        }
+    } else {
+        eprintln!("boot: BIOS HLE (no BIOS image installed)");
+        Ok(None)
     }
 }
 
@@ -1025,6 +1065,72 @@ const TRANSLATION_REV: u32 = 8; // was 7: word-wise RAM guard hash; 7 was 6: ROM
 /// Cache key is the ROM's SHA-256 under the `TRANSLATION_REV` directory,
 /// so stale natives can never load; superseded revision dirs are swept.
 /// With `status`, build progress is reported as `STATUS building <pct>`.
+/// Where a ROM's native translation lives, and why: the single place
+/// the cache key is computed. `doctor`, `prepare` and `play` all use it,
+/// so a frontend never re-derives the key.
+struct NativePlan {
+    sha: String,
+    /// `<cache>/gba-recomp`
+    base: std::path::PathBuf,
+    /// `<cache>/gba-recomp/t<REV>`
+    dir: std::path::PathBuf,
+    /// Key suffix for experimental/BIOS builds (`-e`, `-b<sha8>`).
+    suffix: String,
+    /// Key suffix for the label set (`-g…` gamedb, `-l…` files, or empty).
+    lsuffix: String,
+    lib_path: std::path::PathBuf,
+    from_gamedb: bool,
+    /// Label entries (ROM + IWRAM) feeding the translation.
+    label_entries: usize,
+}
+
+/// Pure key computation: no directory is created or swept.
+fn native_plan(
+    rom_path: &str,
+    rom: &[u8],
+    bios: Option<&[u8]>,
+    gamedb: Option<&gamedb::GameDb>,
+) -> Result<NativePlan, String> {
+    let sha = rom_sha256(rom);
+    let base = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("gba-recomp");
+    let dir = base.join(format!("t{TRANSLATION_REV}"));
+    let mut suffix = if std::env::var_os("RECOMP_EWRAM").is_some() {
+        "-e".to_string()
+    } else {
+        String::new()
+    };
+    if let Some(b) = bios {
+        let bsha = rom_sha256(b);
+        suffix.push_str(&format!("-b{}", &bsha[..8]));
+    }
+    let from_gamedb = gamedb.filter(|db| db.function_count(&sha).map(|n| n > 0).unwrap_or(false));
+    let lbl = match from_gamedb {
+        Some(db) => db.labels(&sha, rom.len())?,
+        None => labels::load_all(rom_path, &sha, rom.len()),
+    };
+    let lsuffix = if lbl.is_empty() {
+        String::new()
+    } else {
+        let blob = labels::Blob::load(&labels::blob_path(&sha));
+        let d = lbl.digest(blob.as_ref());
+        let tag = if from_gamedb.is_some() { 'g' } else { 'l' };
+        format!("-{tag}{:08x}", d as u32 ^ (d >> 32) as u32)
+    };
+    let lib_path = dir.join(format!("{sha}{suffix}{lsuffix}.{LIB_EXT}"));
+    Ok(NativePlan {
+        sha,
+        base,
+        dir,
+        suffix,
+        lsuffix,
+        lib_path,
+        from_gamedb: from_gamedb.is_some(),
+        label_entries: lbl.rom.len() + lbl.iwram.len(),
+    })
+}
+
 fn ensure_native(
     rom_path: &str,
     rom: &[u8],
@@ -1032,11 +1138,10 @@ fn ensure_native(
     bios: Option<&[u8]>,
     gamedb: Option<&gamedb::GameDb>,
 ) -> Result<(libloading::Library, BlockTable), String> {
-    let sha = rom_sha256(rom);
-    let base = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("gba-recomp");
-    let dir = base.join(format!("t{TRANSLATION_REV}"));
+    let plan = native_plan(rom_path, rom, bios, gamedb)?;
+    let NativePlan { sha, base, dir, suffix, lsuffix, lib_path, label_entries, .. } = plan;
+    let from_gamedb = gamedb.filter(|db| db.function_count(&sha).map(|n| n > 0).unwrap_or(false));
+    let _ = lsuffix;
     // Sweep superseded revision directories — they can only hold stale
     // translations no current binary will ever load.
     if let Ok(entries) = std::fs::read_dir(&base) {
@@ -1052,41 +1157,6 @@ fn ensure_native(
         }
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // Experimental EWRAM translations get their own cache entry so they
-    // can never be loaded by (or shadow) a normal run.
-    let mut suffix = if std::env::var_os("RECOMP_EWRAM").is_some() {
-        "-e".to_string()
-    } else {
-        String::new()
-    };
-    // Real-BIOS translations bake region-0 code and different boot/SWI
-    // semantics into the dylib, so they key on the BIOS content too —
-    // swapping the installed BIOS rebuilds rather than loading stale
-    // natives, and HLE/real artifacts can never shadow each other.
-    if let Some(b) = bios {
-        let bsha = rom_sha256(b);
-        suffix.push_str(&format!("-b{}", &bsha[..8]));
-    }
-    // The boundary source — the gamedb when it carries this image
-    // (mapper-grade, full coverage), else label files beside it — drives
-    // BOTH the build and the cache key, so a gamedb build and a file build
-    // never shadow each other and grown coverage retranslates.
-    let from_gamedb = gamedb.filter(|db| db.function_count(&sha).map(|n| n > 0).unwrap_or(false));
-    let lbl = match from_gamedb {
-        Some(db) => db.labels(&sha, rom.len())?,
-        None => labels::load_all(rom_path, &sha, rom.len()),
-    };
-    let lsuffix = if lbl.is_empty() {
-        String::new()
-    } else {
-        let blob = labels::Blob::load(&labels::blob_path(&sha));
-        let d = lbl.digest(blob.as_ref());
-        // 'g' = gamedb-sourced (exhaustive), 'l' = label files — distinct
-        // key families so switching source always retranslates.
-        let tag = if from_gamedb.is_some() { 'g' } else { 'l' };
-        format!("-{tag}{:08x}", d as u32 ^ (d >> 32) as u32)
-    };
-    let lib_path = dir.join(format!("{sha}{suffix}{lsuffix}.{LIB_EXT}"));
     let lib_str = lib_path.to_str().ok_or("non-UTF8 cache path")?;
     if !lib_path.is_file() {
         // Superseded translations of this image (older label sets) can
@@ -1119,7 +1189,7 @@ fn ensure_native(
             Some(db) => {
                 eprintln!(
                     "seeding from gamedb: {} entries (exhaustive)",
-                    lbl.rom.len()
+                    label_entries
                 );
                 db
             }
