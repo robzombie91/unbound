@@ -14,7 +14,7 @@ use super::{
 };
 
 /// Escape a string as a JSON string literal (no serde dependency).
-fn js(s: &str) -> String {
+pub(crate) fn js(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -32,21 +32,21 @@ fn js(s: &str) -> String {
     o
 }
 
-fn jpath(p: &Path) -> String {
+pub(crate) fn jpath(p: &Path) -> String {
     js(&p.to_string_lossy())
 }
 
-fn jopt(p: Option<&Path>) -> String {
+pub(crate) fn jopt(p: Option<&Path>) -> String {
     p.map(jpath).unwrap_or_else(|| "null".into())
 }
 
-fn jlist(v: &[String]) -> String {
+pub(crate) fn jlist(v: &[String]) -> String {
     format!("[{}]", v.iter().map(|s| js(s)).collect::<Vec<_>>().join(","))
 }
 
 /// Silent ROM sanity check: the same rules as `validate_rom`, but returned
 /// as data instead of printed.
-fn rom_problem(rom: &[u8]) -> Option<String> {
+pub(crate) fn rom_problem(rom: &[u8]) -> Option<String> {
     if rom.len() < 0xC0 {
         return Some(format!("{} bytes is smaller than a cartridge header", rom.len()));
     }
@@ -65,17 +65,21 @@ fn ascii(b: &[u8]) -> String {
         .to_string()
 }
 
-struct Opts {
-    rom: Option<String>,
-    json: bool,
-    no_bios: bool,
-    bios: Option<String>,
-    gamedb: Option<String>,
-    status: bool,
-    rebuild: bool,
+pub(crate) struct Opts {
+    pub rom: Option<String>,
+    pub json: bool,
+    pub no_bios: bool,
+    pub bios: Option<String>,
+    pub gamedb: Option<String>,
+    pub status: bool,
+    pub rebuild: bool,
+    /// `cache-clean` only: really delete the `--id` items.
+    pub delete: bool,
+    pub ids: Vec<String>,
+    pub keep_logs: usize,
 }
 
-fn parse(args: &[String]) -> Result<Opts, String> {
+pub(crate) fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         rom: None,
         json: false,
@@ -84,6 +88,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         gamedb: None,
         status: false,
         rebuild: false,
+        delete: false,
+        ids: Vec::new(),
+        keep_logs: 5,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -92,6 +99,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-bios" => o.no_bios = true,
             "--status" => o.status = true,
             "--rebuild" => o.rebuild = true,
+            "--delete" => o.delete = true,
+            "--id" => o.ids.push(it.next().ok_or("--id needs a value")?.clone()),
+            "--keep-logs" => {
+                o.keep_logs = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--keep-logs needs a number")?
+            }
             "--bios" => o.bios = Some(it.next().ok_or("--bios needs a value")?.clone()),
             "--gamedb" => o.gamedb = Some(it.next().ok_or("--gamedb needs a value")?.clone()),
             other if o.rom.is_none() => o.rom = Some(other.to_string()),
@@ -367,7 +382,7 @@ pub fn clean_build_leftovers(dir: &Path, key_stem: &str) {
     }
 }
 
-fn unix_secs(t: std::time::SystemTime) -> u64 {
+pub(crate) fn unix_secs(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -430,16 +445,16 @@ fn meta_json(path: &Path) -> String {
     }
 }
 
-struct Key {
-    sha: String,
-    ewram: bool,
-    bios8: Option<String>,
-    label_kind: &'static str,
-    digest: Option<String>,
+pub(crate) struct Key {
+    pub sha: String,
+    pub ewram: bool,
+    pub bios8: Option<String>,
+    pub label_kind: &'static str,
+    pub digest: Option<String>,
 }
 
 /// `<sha256>[-e][-b<8 hex>][-l|-g<8 hex>]`, as `ensure_native` composes it.
-fn parse_key(stem: &str) -> Option<Key> {
+pub(crate) fn parse_key(stem: &str) -> Option<Key> {
     let (sha, mut rest) = (stem.get(..64)?, stem.get(64..)?);
     if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -468,7 +483,7 @@ fn parse_key(stem: &str) -> Option<Key> {
     Some(k)
 }
 
-fn dir_bytes(p: &Path) -> u64 {
+pub(crate) fn dir_bytes(p: &Path) -> u64 {
     let mut total = 0;
     if let Ok(rd) = std::fs::read_dir(p) {
         for e in rd.flatten() {
@@ -489,15 +504,9 @@ fn mtime(p: &Path) -> String {
         .unwrap_or_else(|_| "null".into())
 }
 
-/// `recomp builds [<rom>] [--json]`: every translation library in the
-/// cache, what is known about it, and whether this runtime can use it.
-pub fn cmd_builds(args: &[String]) -> Result<(), String> {
-    let o = parse(args)?;
-    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("gba-recomp");
-    let mut warnings: Vec<String> = Vec::new();
-
-    // The library `play` would use for the selected ROM (the runtime's
-    // own key logic), when a valid ROM was named.
+/// The library `play` would use for the named ROM (the runtime's own key
+/// logic) and the ROM's SHA-256, when a valid ROM was named.
+pub(crate) fn select_library(o: &Opts, warnings: &mut Vec<String>) -> (Option<PathBuf>, Option<String>) {
     let mut selected: Option<PathBuf> = None;
     let mut rom_sha: Option<String> = None;
     if let Some(rp) = &o.rom {
@@ -517,6 +526,24 @@ pub fn cmd_builds(args: &[String]) -> Result<(), String> {
             Err(e) => warnings.push(format!("{rp}: {e}")),
         }
     }
+    (selected, rom_sha)
+}
+
+/// Same ROM, same EWRAM/BIOS build: the family `ensure_native` sweeps when
+/// the label set changes. A library of another family is a different
+/// valid build, not a superseded one.
+pub(crate) fn same_family(a: &Key, b: &Key) -> bool {
+    a.sha == b.sha && a.ewram == b.ewram && a.bios8 == b.bios8
+}
+
+/// `recomp builds [<rom>] [--json]`: every translation library in the
+/// cache, what is known about it, and whether this runtime can use it.
+pub fn cmd_builds(args: &[String]) -> Result<(), String> {
+    let o = parse(args)?;
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("gba-recomp");
+    let mut warnings: Vec<String> = Vec::new();
+
+    let (selected, rom_sha) = select_library(&o, &mut warnings);
 
     let mut builds: Vec<String> = Vec::new();
     let mut inter: Vec<String> = Vec::new();
@@ -551,11 +578,17 @@ pub fn cmd_builds(args: &[String]) -> Result<(), String> {
                 };
                 let is_sel = selected.as_deref() == Some(path.as_path());
                 let same_rom = rom_sha.as_deref() == Some(key.sha.as_str());
+                let same_fam = same_rom
+                    && selected
+                        .as_deref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|st| parse_key(&st.to_string_lossy()))
+                        .is_some_and(|sk| same_family(&sk, &key));
                 let status = if !current_rev {
                     "obsolete"
                 } else if is_sel {
                     "selected"
-                } else if same_rom {
+                } else if same_fam {
                     "superseded"
                 } else {
                     "available"

@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use recomp_core::{analyze, build_library, labels, Compiler, FileLabels, LabelSource};
 
+mod cache_clean;
 mod doctor;
 mod packfile;
 mod play;
@@ -64,6 +65,7 @@ fn main() -> ExitCode {
         Some("doctor") => doctor::cmd_doctor(&args[1..]),
         Some("prepare") => doctor::cmd_prepare(&args[1..]),
         Some("builds") => doctor::cmd_builds(&args[1..]),
+        Some("cache-clean") => cache_clean::cmd_cache_clean(&args[1..]),
         // A packaged binary (manifest beside the executable) plays its
         // pinned title when launched bare — double-click behavior.
         None if packfile::load().is_some() => play::cmd_play(&[]),
@@ -107,6 +109,16 @@ Uses play's own cache-key logic, so the answer is what play would do."),
     ], "Read-only list of every cached translation library: its cache-key parts (ROM sha256, label \
 set, BIOS, EWRAM), size, date, whether this runtime can load it, which one `play` would use for the \
 ROM, and the recorded build facts (or null where none were recorded). Also the cache's disk usage."),
+    ("cache-clean", "recomp cache-clean [<rom>] [--json] [--keep-logs N] [--delete --id ID ...]", &[
+        "--json         one JSON object on stdout (schema 1), for frontends",
+        "--keep-logs N  keep the newest N saved build logs (default 5)",
+        "--delete       really remove the items named by --id (ids come from the list)",
+    ], "Opt-in cleanup of regenerable build files. Without --delete it only lists what is safe to \
+remove (obsolete or superseded libraries, abandoned compiler files, orphan build records, old build \
+logs), their sizes, and what is kept and why. With --delete each --id is re-validated against a fresh \
+scan (changed or vanished items are stale and untouched), symlinks and paths outside the cache are \
+refused, and nothing is removed while a game or build is running. Never touches ROMs, saves, BIOS, \
+labels, snapshots, backups or config. Existing sweeps in play/prepare are unchanged."),
     ("prepare", "recomp prepare <rom> [--status] [--rebuild] [--bios file] [--no-bios] [--gamedb file]", &[
         "--status     progress as STATUS lines on stdout; ends with `STATUS ready <blocks> built|reused`",
         "--rebuild    discard the cached library first",
