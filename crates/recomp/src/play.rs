@@ -901,6 +901,9 @@ impl ApplicationHandler for PlayApp {
             // through to the overlay redraw; the same press must not also be
             // fed to the menu as a Cancel.
             if !self.paused {
+                // The pause drained the audio ring: re-prime it (ring-driven
+                // fill) before the wall clock takes over again.
+                self.primed = false;
                 self.suppress = !keys & 0x3FF;
                 self.nav_prev = nav;
                 return;
@@ -975,6 +978,7 @@ impl ApplicationHandler for PlayApp {
                 // buffer into the game. The cursor is re-hidden by the next
                 // reconcile if fullscreen.
                 reset_audio_counters(&self.streams);
+                self.primed = false; // ring drained while paused: re-prime
                 self.suppress = !keys & 0x3FF;
                 return;
             }
@@ -1000,15 +1004,23 @@ impl ApplicationHandler for PlayApp {
             }
         }
 
-        // Audio-clock pacing: the device callback consumes at a fixed rate, so
-        // run exactly as many frames as the ring needs — production follows
-        // consumption, immune to display refresh rate (ProMotion) and window-
-        // server throttling. Without a device, wall-clock pace at the hardware
-        // frame rate (handled below).
+        // Wall-clock pacing: steady state runs one emulated frame per tick on
+        // the monotonic 59.7275 Hz `next_frame` schedule and presents it at its
+        // deadline, so presentation spacing never depends on the audio
+        // device's callback size (an audio-ring-gated loop emulated 2-3 frames
+        // per tick and presented one: 23.5 fps, see RECOMP_TRACE_PACING).
+        // Audio drift is absorbed by the resampler's bounded +/-2% rate trim,
+        // never by adding or skipping frames. The ring-driven fill stays only
+        // for priming: startup, after a pause, after the device is restored.
+        let wall = self.stream.is_none() || self.primed;
         let mut ran = 0u32;
         let loop_t0 = self.pace.is_some().then(Instant::now);
         while ran < 4 {
-            if self.stream.is_some() {
+            if wall {
+                if ran >= 1 {
+                    break;
+                }
+            } else if self.stream.is_some() {
                 // Both rings are live (the menu can crossfade between them), so
                 // pace on the emptier one — neither faithful nor enhanced may
                 // be allowed to starve.
@@ -1019,8 +1031,6 @@ impl ApplicationHandler for PlayApp {
                 if fill >= RING_TARGET {
                     break;
                 }
-            } else if ran >= 1 {
-                break;
             }
             ran += 1;
             self.run_one_frame();
@@ -1053,14 +1063,24 @@ impl ApplicationHandler for PlayApp {
             }
             return;
         }
-        if self.stream.is_none() {
-            self.next_frame += Duration::from_nanos(16_742_706); // 59.7275 Hz
+        if wall {
+            let period = Duration::from_nanos(16_742_706); // 59.7275 Hz
+            self.next_frame += period;
             let now = Instant::now();
             if self.next_frame > now {
+                let sl_t0 = now;
                 std::thread::sleep(self.next_frame - now);
-            } else {
+                if let Some(p) = self.pace.as_mut() {
+                    p.t_sleep += sl_t0.elapsed().as_secs_f64();
+                }
+            } else if now - self.next_frame > period {
+                // Genuine overrun (more than a whole frame late): resync to
+                // now instead of bursting to catch up — the lost time is
+                // dropped, never accumulated as drift or replayed.
                 self.next_frame = now;
             }
+            // Late by less than one period: no sleep, and the schedule is
+            // kept, so the next tick (one frame at most) absorbs it.
         }
 
         // Resolve the visible image (temporal response + color LUT) and
