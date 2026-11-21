@@ -894,6 +894,10 @@ impl ApplicationHandler for PlayApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Release the GPU presenter while the event loop (and with it the
+        // Wayland connection) is still alive: dropped later, wgpu's EGL
+        // teardown calls into a closed wl_display and SIGSEGVs.
+        self.presenter = None;
         // Final teardown on a clean exit (window closed / menu Quit): this is
         // winit's guaranteed last callback, so it runs whether or not
         // `run_app` returns on a given platform. The in-loop periodic save
