@@ -775,12 +775,12 @@ fn chain_groups(blocks: &[Block]) -> Vec<Vec<usize>> {
         i
     }
     for (i, b) in blocks.iter().enumerate() {
-        if b.addr >> 24 != 8 {
+        if !matches!(b.addr >> 24, 8 | 9) {
             continue;
         }
         for key in static_exit_keys(b) {
             if let Some(&j) = key_idx.get(&key) {
-                if blocks[j].addr >> 24 == 8 {
+                if matches!(blocks[j].addr >> 24, 8 | 9) {
                     let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                     if ri != rj {
                         parent[ri] = rj;

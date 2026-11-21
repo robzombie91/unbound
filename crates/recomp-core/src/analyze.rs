@@ -50,7 +50,7 @@ pub struct View<'a> {
 impl View<'_> {
     fn slice(&self, addr: u32) -> Option<(&[u8], usize)> {
         match addr >> 24 {
-            0x08 => {
+            0x08 | 0x09 => {
                 let off = (addr & 0x01FF_FFFF) as usize;
                 (off < self.rom.len()).then_some((self.rom, off))
             }
@@ -147,7 +147,7 @@ pub fn analyze(view: &View, seeds: &[u32]) -> Analysis {
         // ROM and BIOS are fixed images: speculative discovery is safe
         // (junk blocks are never dispatched). View::valid gates BIOS
         // targets on an image actually being present.
-        if region == 8 || region == 0 {
+        if region == 8 || region == 9 || region == 0 {
             return true;
         }
         from_ram || seed_set.contains(&target_key)
@@ -167,7 +167,7 @@ pub fn analyze(view: &View, seeds: &[u32]) -> Analysis {
             continue;
         }
 
-        let from_ram = !matches!(start >> 24, 0x08 | 0x00);
+        let from_ram = !matches!(start >> 24, 0x08 | 0x09 | 0x00);
         let max_len = if from_ram { 512 } else { 4096 };
         let mut instrs = Vec::new();
         let mut addr = start;

@@ -1019,7 +1019,7 @@ fn status_line(s: &str) {
 /// guards, conditional-BL link fix; 3 = MidiKey2Freq HLE + sound
 /// FIFO/DMA timing fixes (profiled state shifts); 4 = SWI ends blocks
 /// (halt ordering vs following instructions — scanline-effect timing).
-const TRANSLATION_REV: u32 = 6; // was 5: native loads now publish their PC (open-bus prefetch)
+const TRANSLATION_REV: u32 = 7; // was 6: ROM mirror 0x09 now translatable (was 5: native loads publish their PC)
 
 /// Locate (or build) the cached native translation for this image.
 /// Cache key is the ROM's SHA-256 under the `TRANSLATION_REV` directory,
