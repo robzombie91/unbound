@@ -464,10 +464,13 @@ impl PlayApp {
         };
         if let Some(g) = self.pad.as_mut() {
             while g.next_event().is_some() {}
+            // Only connected pads: an unplugged one lingers in the list and
+            // would otherwise shadow a replugged controller.
             let chosen = g
                 .gamepads()
+                .filter(|(_, gp)| gp.is_connected())
                 .find(|(_, gp)| gp.name() == self.icfg.gamepad_name)
-                .or_else(|| g.gamepads().next());
+                .or_else(|| g.gamepads().find(|(_, gp)| gp.is_connected()));
             if let Some((_, gp)) = chosen {
                 let dz = self.icfg.stick_deadzone;
                 for b in input_config::Button::ALL {
@@ -517,7 +520,7 @@ impl PlayApp {
                 nav.open |= gp.is_pressed(Gb::Mode);
             }
         }
-        (keys, nav)
+        (input_config::cancel_opposites(keys), nav)
     }
 
     /// One emulated frame plus its audio handoff to the rings. Counts native

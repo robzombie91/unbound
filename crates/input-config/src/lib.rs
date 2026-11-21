@@ -246,7 +246,9 @@ impl Default for InputConfig {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
         Self {
-            device: Device::Keyboard,
+            // A connected pad is OR-ed on top of the keyboard, which always
+            // works; `device = keyboard` in input.cfg turns the pad off.
+            device: Device::Gamepad, // was Keyboard
             gamepad_name: String::new(),
             // the historical play-command mapping
             keys: [
@@ -364,6 +366,21 @@ impl InputConfig {
         }
         std::fs::write(&path, self.serialize()).map_err(|e| e.to_string())
     }
+}
+
+/// Cancel opposite directions in an active-low KEYINPUT mask: Left+Right
+/// (or Up+Down) held together, from any mix of keyboard, d-pad and stick,
+/// both read as released. The GBA d-pad cannot press opposites, and some
+/// games misbehave when they appear.
+pub fn cancel_opposites(mut keys: u16) -> u16 {
+    let (r, l, u, d) = (Button::Right.bit(), Button::Left.bit(), Button::Up.bit(), Button::Down.bit());
+    if keys & (r | l) == 0 {
+        keys |= r | l;
+    }
+    if keys & (u | d) == 0 {
+        keys |= u | d;
+    }
+    keys
 }
 
 pub fn button_by_name(name: &str) -> Option<Button> {
@@ -632,6 +649,41 @@ pub fn install_bios(src: &std::path::Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pad_is_on_by_default_and_keyboard_can_disable_it() {
+        assert_eq!(InputConfig::default().device, Device::Gamepad);
+        assert_eq!(InputConfig::parse("").device, Device::Gamepad);
+        assert_eq!(InputConfig::parse("device = keyboard\n").device, Device::Keyboard);
+    }
+
+    #[test]
+    fn default_bindings_never_share_a_source() {
+        let d = InputConfig::default();
+        for i in 0..10 {
+            for j in (i + 1)..10 {
+                assert_ne!(d.pads[i], d.pads[j], "pad {i}/{j}");
+                assert_ne!(d.keys[i], d.keys[j], "key {i}/{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn opposites_cancel_and_the_rest_pass() {
+        let all_up = 0x3FFu16;
+        let press = |bs: &[Button]| bs.iter().fold(all_up, |k, b| k & !b.bit());
+        // keyboard Left + stick Right -> neither
+        assert_eq!(cancel_opposites(press(&[Button::Left, Button::Right])), all_up);
+        assert_eq!(cancel_opposites(press(&[Button::Up, Button::Down, Button::A])), press(&[Button::A]));
+        // single directions and diagonals are untouched
+        assert_eq!(cancel_opposites(press(&[Button::Left])), press(&[Button::Left]));
+        let diag = press(&[Button::Up, Button::Right]);
+        assert_eq!(cancel_opposites(diag), diag);
+        // keyboard and pad pressing different buttons both register
+        let kb = press(&[Button::A]);
+        let pad = press(&[Button::B, Button::L]);
+        assert_eq!(kb & pad, press(&[Button::A, Button::B, Button::L]));
+    }
 
     #[test]
     fn roundtrip() {
