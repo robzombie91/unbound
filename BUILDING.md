@@ -20,6 +20,16 @@
 > attaches the clock to ROMs without the Seiko signature, and
 > `RECOMP_RTC_EPOCH=<unix seconds>` freezes it for reproducible comparisons.
 > Run tests with `cargo test --release -p gba-core -p recomp-core -p armv4t`.
+>
+> **Source ROM.** Pokémon Unbound is distributed as a UPS patch, not a ROM. You
+> need your own legally obtained copy of the base game it patches (a Pokémon
+> FireRed v1.0 (USA) image, 16 MiB, game code `BPRE`) and a UPS tool; the
+> patched result is a 32 MiB `.gba`. UPS patches carry checksums of the source
+> and result, so let the tool verify them rather than trusting a file name.
+> Keep the ROM, the patch, your save, `~/.config/gba-recomp/labels/` and the
+> cache outside the repository (`.gitignore` covers the usual extensions).
+> Nothing here downloads or ships any of them.
+>
 > The upstream text follows.
 
 The workspace builds three user-facing binaries:
