@@ -27,6 +27,31 @@ pub fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Headless self-check behind `--check-install`: where the runtime is and
+/// whether it answers. Exit code 0 = usable.
+#[cfg(not(target_os = "android"))]
+pub fn check_install() -> i32 {
+    println!("gba-launcher {}", env!("CARGO_PKG_VERSION"));
+    let bin = match platform::recomp_bin() {
+        Ok(b) => b,
+        Err(e) => {
+            println!("runtime: {e}");
+            return 1;
+        }
+    };
+    println!("runtime: {}", bin.display());
+    match platform::recomp_version() {
+        Some(v) => {
+            println!("runtime version: {v}");
+            0
+        }
+        None => {
+            println!("runtime version: unknown (the runtime did not answer `--version`)");
+            1
+        }
+    }
+}
+
 pub fn run(options: eframe::NativeOptions) -> eframe::Result {
     eframe::run_native(
         "gba-launcher",
