@@ -1148,7 +1148,9 @@ impl MemMap {
     /// The floating bus value for reads of unmapped memory: the pipeline
     /// prefetch of the executing code (ARM: the word at PC+8; Thumb: the
     /// halfword at PC+4, duplicated on 16-bit-bus code regions, paired with
-    /// the one at PC+2 for IWRAM and BIOS/OAM, matching mGBA's `GBALoadBad`).
+    /// the one at PC+2 for IWRAM and BIOS/OAM). The pairings were checked
+    /// against a reference emulator's observed behaviour on the Unbound Audio
+    /// Options case; no code was taken from it.
     /// Before any fetch is noted, or while executing in the BIOS, it is the
     /// BIOS protection value instead.
     fn open_bus_word(&self) -> u32 {

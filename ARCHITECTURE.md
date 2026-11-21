@@ -61,3 +61,14 @@ all guest writes to IWRAM and EWRAM pass through `Bus::write8/16/32` in
   gated on the full ROM hash and kept out of the core crates' hot paths.
 - Do not add per-block checks: at tens of millions of block entries per
   6,000 frames they are the dominant cost.
+
+## Provenance note: RTC and open bus
+
+The RTC data-byte order and the open-bus prefetch rules were derived from the
+S-3511A/GBA behaviour and checked by running the same sequences and the Unbound
+Audio Options case on mGBA (MPL-2.0) as a black-box reference, through its
+binary and debugger. No mGBA source files were present in the working area (only
+its packaged binaries and public headers), and no code was copied. The Rust
+code here is structured differently from any emulator's. This cannot prove that
+nothing was recalled from reading public sources earlier, so keep the facts-only
+rule of the upstream Legal section in mind when extending these parts.

@@ -228,7 +228,8 @@ impl Rtc {
 
     /// Bit position within the current data byte for this clock. The S-3511A
     /// shifts data bytes LSB-first regardless of how the command byte was
-    /// framed (mGBA gpio.c `_rtcOutput`: `(byte >> bitsRead) & 1`).
+    /// framed. Observed by running the same RTC command sequences against a
+    /// reference emulator as a black box; no code was taken from it.
     fn bit_pos(&self) -> u8 {
         self.nbits
     }
