@@ -333,6 +333,11 @@ fn inline_body(cx: &Ctx, instr: &Instr) -> Option<String> {
             if rd == PC {
                 return None;
             }
+            if load {
+                // Publish the load's own address so a read of unmapped memory
+                // can derive the executing code's prefetch (open bus).
+                let _ = writeln!(s, "        c[15] = 0x{:08x}u;", instr.addr);
+            }
             let base = cx.reg(rn, instr);
             // Thumb PC-relative loads use the word-aligned base.
             let base = if cx.thumb && rn == PC {
@@ -414,6 +419,9 @@ fn inline_body(cx: &Ctx, instr: &Instr) -> Option<String> {
             let regs: Vec<u8> = (0..16).filter(|r| rlist & (1 << r) != 0).collect();
             let total = regs.len() as u32 * 4;
             let lowest = rlist.trailing_zeros() as u8;
+            if load {
+                let _ = writeln!(s, "        c[15] = 0x{:08x}u;", instr.addr);
+            }
             let _ = writeln!(s, "        uint32_t base = c[{rn}];");
             let start = match (up, pre) {
                 (true, false) => "base".to_string(),

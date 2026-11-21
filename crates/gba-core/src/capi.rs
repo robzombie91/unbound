@@ -59,14 +59,29 @@ extern "C" fn rt_chain_gate(m: *mut core::ffi::c_void) -> u32 {
         || (mach.bus.irq_pending() && mach.cpu.cpsr & crate::cpu::FLAG_I == 0)) as u32
 }
 
+/// Native loads store their own address in `c[15]` before reading; a read of
+/// unmapped memory (open bus) needs it to derive the executing code's prefetch.
+#[inline(always)]
+fn open_bus_pc(mach: &mut crate::Machine, a: u32) {
+    let region = a >> 24;
+    if region >= 0x10 || (region == 0 && a >= 0x4000) {
+        mach.bus.fetch_key = mach.cpu.regs[15] | ((mach.cpu.cpsr >> 5) & 1);
+    }
+}
 extern "C" fn rt_read8(m: *mut core::ffi::c_void, a: u32) -> u32 {
-    crate::Bus::read8(&mut mach!(m).bus, a) as u32
+    let mach = mach!(m);
+    open_bus_pc(mach, a);
+    crate::Bus::read8(&mut mach.bus, a) as u32
 }
 extern "C" fn rt_read16(m: *mut core::ffi::c_void, a: u32) -> u32 {
-    crate::Bus::read16(&mut mach!(m).bus, a) as u32
+    let mach = mach!(m);
+    open_bus_pc(mach, a);
+    crate::Bus::read16(&mut mach.bus, a) as u32
 }
 extern "C" fn rt_read32(m: *mut core::ffi::c_void, a: u32) -> u32 {
-    crate::Bus::read32(&mut mach!(m).bus, a)
+    let mach = mach!(m);
+    open_bus_pc(mach, a);
+    crate::Bus::read32(&mut mach.bus, a)
 }
 extern "C" fn rt_write8(m: *mut core::ffi::c_void, a: u32, v: u32) {
     crate::Bus::write8(&mut mach!(m).bus, a, v as u8)

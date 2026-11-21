@@ -180,6 +180,11 @@ pub struct MemMap {
     /// `note_fetch`, and by the native dispatch loop at block entry).
     /// Region-0 data reads return real bytes only then.
     pub pc_in_bios: bool,
+    /// Address of the instruction being executed (bit 0 = Thumb), noted per
+    /// interpreter step and at native block dispatch; 0 = none noted yet.
+    /// Unmapped reads return the pipeline prefetch derived from it (see
+    /// `open_bus_word`).
+    pub fetch_key: u32,
     /// Detected backup medium (drives 0x0D/0x0E region behavior).
     pub backup: BackupKind,
     pub flash: Option<Flash>,
@@ -284,6 +289,7 @@ impl MemMap {
             bios_open: 0xE129_F000, // after startup
             real_bios: false,
             pc_in_bios: false,
+            fetch_key: 0,
             backup,
             flash,
             eeprom,
@@ -1116,6 +1122,52 @@ impl MemMap {
         lo | (hi << 16)
     }
 
+    /// Side-effect-free 16-bit code fetch for `open_bus_word` (ROM, EWRAM,
+    /// IWRAM and the real BIOS image; anything else reads as 0).
+    fn peek16(&self, a: u32) -> u32 {
+        let a = a & !1;
+        let rd = |m: &[u8], o: usize| -> u32 {
+            if o + 2 <= m.len() { u16::from_le_bytes([m[o], m[o + 1]]) as u32 } else { 0 }
+        };
+        match a >> 24 {
+            0x00 if a < 0x4000 && self.real_bios => rd(&self.bios, a as usize),
+            0x02 => rd(&self.ewram, (a & 0x3_FFFF) as usize),
+            0x03 => rd(&self.iwram, (a & 0x7FFF) as usize),
+            0x08..=0x0D => {
+                let i = Self::rom_index(a);
+                if i + 2 <= self.rom.len() {
+                    rd(&self.rom, i)
+                } else {
+                    (Self::rom_open_bus(a) as u32) | ((Self::rom_open_bus(a | 1) as u32) << 8)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// The floating bus value for reads of unmapped memory: the pipeline
+    /// prefetch of the executing code (ARM: the word at PC+8; Thumb: the
+    /// halfword at PC+4, duplicated on 16-bit-bus code regions, paired with
+    /// the one at PC+2 for IWRAM and BIOS/OAM, matching mGBA's `GBALoadBad`).
+    /// Before any fetch is noted, or while executing in the BIOS, it is the
+    /// BIOS protection value instead.
+    fn open_bus_word(&self) -> u32 {
+        let pc = self.fetch_key & !1;
+        if self.fetch_key == 0 || pc < 0x4000 {
+            return self.bios_open;
+        }
+        if self.fetch_key & 1 == 0 {
+            return self.peek16(pc.wrapping_add(8)) | (self.peek16(pc.wrapping_add(10)) << 16);
+        }
+        let h4 = self.peek16(pc.wrapping_add(4));
+        let h2 = self.peek16(pc.wrapping_add(2));
+        match pc >> 24 {
+            0x03 => h4 | (h2 << 16),
+            0x00 | 0x07 => h2 | (h4 << 16),
+            _ => h4 | (h4 << 16),
+        }
+    }
+
     /// Reads past the cartridge's physical end return an address-derived
     /// 16-bit pattern (hardware reference: cartridge bus with nothing
     /// driving it).
@@ -1147,7 +1199,7 @@ impl Bus for MemMap {
                 } else {
                     // Open bus: the floating bus carries the current
                     // instruction prefetch, byte-laned by address.
-                    (self.bios_open >> ((addr & 3) * 8)) as u8
+                    (self.open_bus_word() >> ((addr & 3) * 8)) as u8
                 }
             }
             0x02 => self.ewram[(addr & 0x3_FFFF) as usize],
@@ -1185,8 +1237,8 @@ impl Bus for MemMap {
                 Some(flash) => flash.read(addr),
                 None => self.sram[(addr & 0xFFFF) as usize],
             },
-            // Open bus (see region 0): the last prefetched word.
-            _ => (self.bios_open >> ((addr & 3) * 8)) as u8,
+            // Open bus (see region 0): the executing code's prefetch word.
+            _ => (self.open_bus_word() >> ((addr & 3) * 8)) as u8,
         }
     }
 
@@ -1508,6 +1560,7 @@ impl Bus for MemMap {
     }
 
     fn note_fetch(&mut self, key: u32) {
+        self.fetch_key = key;
         if !self.real_bios {
             return;
         }
@@ -1825,5 +1878,28 @@ mod tests {
         mem.note_fetch(0x200);
         assert_eq!(mem.read32(0x0000_8000), 0xCAFE_F00D);
         assert_eq!(mem.read8(0x0100_0000), 0x0D);
+    }
+
+    #[test]
+    fn unmapped_reads_return_executing_code_prefetch() {
+        // Unbound's 0xFF-terminated string copy reads an unmapped source
+        // from `ldrb` at 0x08008D90 whose PC+4 opcode is `cmp r0,#0xff`
+        // (0x28FF): hardware yields 0xFF on even byte lanes, which ends the copy.
+        let mut rom = vec![0u8; 0x100];
+        rom[0x10..0x12].copy_from_slice(&0x780Au16.to_le_bytes()); // ldrb r2,[r1]
+        rom[0x12..0x14].copy_from_slice(&0x1C10u16.to_le_bytes());
+        rom[0x14..0x16].copy_from_slice(&0x28FFu16.to_le_bytes()); // cmp r0,#0xff
+        rom[0x20..0x24].copy_from_slice(&0xE1A0_1002u32.to_le_bytes());
+        rom[0x28..0x2C].copy_from_slice(&0xCAFE_F00Du32.to_le_bytes());
+        let mut mem = MemMap::new(rom);
+        mem.note_fetch(0x0800_0010 | 1); // Thumb, executing at 0x08000010
+        assert_eq!(mem.read8(0xE8E8_D5BC), 0xFF);
+        assert_eq!(mem.read8(0xE8E8_D5BD), 0x28);
+        assert_eq!(mem.read16(0x1000_0000), 0x28FF);
+        assert_eq!(mem.read32(0x0100_0000), 0x28FF_28FF);
+        mem.note_fetch(0x0800_0020); // ARM: word at PC+8
+        assert_eq!(mem.read32(0xE8E8_D5BC), 0xCAFE_F00D);
+        // BIOS protection reads keep their own value.
+        assert_eq!(mem.read32(0x10), 0xE129_F000);
     }
 }
