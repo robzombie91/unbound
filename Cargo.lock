@@ -1464,6 +1464,7 @@ dependencies = [
  "input-config",
  "rfd",
  "screen",
+ "serde_json",
  "sha2",
  "winit",
 ]
