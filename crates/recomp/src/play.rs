@@ -343,6 +343,7 @@ struct PlayApp {
     native_run: u64,
     fallback_run: u64,
     primed: bool,
+    prime_frames: u32,
     next_frame: Instant,
     audio_watch: Instant,
     audio_consumed_last: u64,
@@ -709,6 +710,14 @@ impl PlayApp {
         }
     }
 
+    /// Re-arm audio priming (after a pause): the device holds (silence, no
+    /// consumption) while the rings refill from real-time production.
+    fn rearm_priming(&mut self) {
+        self.primed = false;
+        self.prime_frames = 0;
+        self.streams.lock().unwrap().hold = true;
+    }
+
     /// The audio-device watchdog (runs on the outer tick, not the production
     /// loop — a dead consumer leaves the ring full and the production loop
     /// never executes, which is exactly the case this must catch).
@@ -748,10 +757,13 @@ impl PlayApp {
             if let Some(t) = self.audio_retry {
                 if t.elapsed().as_secs() >= 5 {
                     self.audio_retry = Some(Instant::now());
+                    // Hold the new device until the rings refill in real time.
+                    self.streams.lock().unwrap().hold = true;
                     if let Some(s) = start_audio(self.streams.clone()) {
                         eprintln!("audio: output device restored");
                         self.stream = Some(s);
                         self.primed = false;
+                        self.prime_frames = 0;
                         self.audio_consumed_last = 0;
                         self.audio_stalls = 0;
                         reset_audio_counters(&self.streams);
@@ -901,9 +913,9 @@ impl ApplicationHandler for PlayApp {
             // through to the overlay redraw; the same press must not also be
             // fed to the menu as a Cancel.
             if !self.paused {
-                // The pause drained the audio ring: re-prime it (ring-driven
-                // fill) before the wall clock takes over again.
-                self.primed = false;
+                // The pause drained the audio ring: re-prime it in real time
+                // (device holds) instead of emulating extra frames.
+                self.rearm_priming();
                 self.suppress = !keys & 0x3FF;
                 self.nav_prev = nav;
                 return;
@@ -978,7 +990,7 @@ impl ApplicationHandler for PlayApp {
                 // buffer into the game. The cursor is re-hidden by the next
                 // reconcile if fullscreen.
                 reset_audio_counters(&self.streams);
-                self.primed = false; // ring drained while paused: re-prime
+                self.rearm_priming(); // ring drained while paused
                 self.suppress = !keys & 0x3FF;
                 return;
             }
@@ -1004,46 +1016,32 @@ impl ApplicationHandler for PlayApp {
             }
         }
 
-        // Wall-clock pacing: steady state runs one emulated frame per tick on
-        // the monotonic 59.7275 Hz `next_frame` schedule and presents it at its
+        // Wall-clock pacing: every tick emulates exactly one frame on the
+        // monotonic 59.7275 Hz `next_frame` schedule and presents it at its
         // deadline, so presentation spacing never depends on the audio
         // device's callback size (an audio-ring-gated loop emulated 2-3 frames
         // per tick and presented one: 23.5 fps, see RECOMP_TRACE_PACING).
         // Audio drift is absorbed by the resampler's bounded +/-2% rate trim,
-        // never by adding or skipping frames. The ring-driven fill stays only
-        // for priming: startup, after a pause, after the device is restored.
-        let wall = self.stream.is_none() || self.primed;
-        let mut ran = 0u32;
+        // never by adding or skipping frames. Priming never runs extra frames
+        // either: while `primed` is false the device holds (plays silence,
+        // consumes nothing) and the rings fill in real time.
         let loop_t0 = self.pace.is_some().then(Instant::now);
-        while ran < 4 {
-            if wall {
-                if ran >= 1 {
-                    break;
-                }
-            } else if self.stream.is_some() {
-                // Both rings are live (the menu can crossfade between them), so
-                // pace on the emptier one — neither faithful nor enhanced may
-                // be allowed to starve.
-                let fill = {
-                    let st = self.streams.lock().unwrap();
-                    (st.mixed.len() / 2).min(st.psg.len() / 2)
-                };
-                if fill >= RING_TARGET {
-                    break;
-                }
-            }
-            ran += 1;
-            self.run_one_frame();
-        }
+        self.run_one_frame();
         if let (Some(t0), Some(p)) = (loop_t0, self.pace.as_mut()) {
-            p.frames(ran, t0.elapsed().as_secs_f64());
+            p.frames(1, t0.elapsed().as_secs_f64());
         }
 
-        // Once both rings first reach target, the buffer has primed: discard
-        // the cold-start underruns so they don't report as a defect.
+        // Once both rings reach target, the buffer has primed: open the device
+        // and discard the cold-start counters so they don't report as a
+        // defect. After ~1 s open regardless, so a ring that never fills can
+        // not leave the output silent forever.
         if !self.primed && self.stream.is_some() {
-            let st = self.streams.lock().unwrap();
-            if (st.mixed.len() / 2).min(st.psg.len() / 2) >= RING_TARGET {
+            self.prime_frames += 1;
+            let mut st = self.streams.lock().unwrap();
+            if (st.mixed.len() / 2).min(st.psg.len() / 2) >= RING_TARGET
+                || self.prime_frames >= 60
+            {
+                st.hold = false;
                 drop(st);
                 self.primed = true;
                 reset_audio_counters(&self.streams);
@@ -1052,36 +1050,23 @@ impl ApplicationHandler for PlayApp {
 
         self.audio_watchdog();
 
-        if ran == 0 {
-            // Ring is full: let the device drain a little before the next tick.
-            // (winit pumps OS events between ticks; no explicit pump needed.)
-            let sl_t0 = Instant::now();
-            std::thread::sleep(Duration::from_millis(2));
+        let period = Duration::from_nanos(16_742_706); // 59.7275 Hz
+        self.next_frame += period;
+        let now = Instant::now();
+        if self.next_frame > now {
+            let sl_t0 = now;
+            std::thread::sleep(self.next_frame - now);
             if let Some(p) = self.pace.as_mut() {
                 p.t_sleep += sl_t0.elapsed().as_secs_f64();
-                p.exit(Instant::now());
             }
-            return;
+        } else if now - self.next_frame > period {
+            // Genuine overrun (more than a whole frame late): resync to
+            // now instead of bursting to catch up — the lost time is
+            // dropped, never accumulated as drift or replayed.
+            self.next_frame = now;
         }
-        if wall {
-            let period = Duration::from_nanos(16_742_706); // 59.7275 Hz
-            self.next_frame += period;
-            let now = Instant::now();
-            if self.next_frame > now {
-                let sl_t0 = now;
-                std::thread::sleep(self.next_frame - now);
-                if let Some(p) = self.pace.as_mut() {
-                    p.t_sleep += sl_t0.elapsed().as_secs_f64();
-                }
-            } else if now - self.next_frame > period {
-                // Genuine overrun (more than a whole frame late): resync to
-                // now instead of bursting to catch up — the lost time is
-                // dropped, never accumulated as drift or replayed.
-                self.next_frame = now;
-            }
-            // Late by less than one period: no sleep, and the schedule is
-            // kept, so the next tick (one frame at most) absorbs it.
-        }
+        // Late by less than one period: no sleep, and the schedule is
+        // kept, so the next tick (one frame at most) absorbs it.
 
         // Resolve the visible image (temporal response + color LUT) and
         // present it (downstream of production, never the pacing source).
@@ -1334,6 +1319,8 @@ Place your own dump as gba_bios.bin next to the executable:\n  {}",
     eprintln!("audio engine: {desc}");
     let streams = Arc::new(Mutex::new(AudioStreams::default()));
     streams.lock().unwrap().enhanced_on = av.audio_enhanced;
+    // Start held: the rings prime in real time before the device opens.
+    streams.lock().unwrap().hold = true;
     let stream = start_audio(streams.clone());
 
     // Bindings come from the launcher-managed config (defaults match the
@@ -1456,6 +1443,7 @@ Place your own dump as gba_bios.bin next to the executable:\n  {}",
         native_run: 0,
         fallback_run: 0,
         primed: false,
+        prime_frames: 0,
         next_frame: Instant::now(),
         audio_watch: Instant::now(),
         audio_consumed_last: 0,

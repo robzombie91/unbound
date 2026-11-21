@@ -1202,6 +1202,10 @@ struct AudioStreams {
     /// Set by the stream error callback; the play loop's watchdog turns
     /// it into a loud wall-clock fallback plus periodic retry.
     dead: bool,
+    /// Priming gate (play loop): while set, the callback plays silence and
+    /// consumes nothing, so the rings fill from real-time production
+    /// instead of from extra emulated frames. Default off = normal output.
+    hold: bool,
 }
 
 /// The premium path's consumer state: one interpolator per Direct Sound
@@ -1337,6 +1341,10 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 let mut st = streams.lock().unwrap();
                 // Liveness signal for the play loop's device watchdog.
                 st.consumed += (out.len() / channels.max(1)) as u64;
+                if st.hold {
+                    out.fill(T::from_sample(0.0f32));
+                    return;
+                }
                 for frame in out.chunks_mut(channels) {
                     // Enhanced output (always computed so the ring stays
                     // drained and the path is warm for a live switch).
