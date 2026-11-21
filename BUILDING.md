@@ -1,5 +1,27 @@
 # Building from source
 
+> **Unbound fork notes.** Linux is the only platform tried in this fork.
+> You need Rust (stable), a C compiler named `cc` (a *run-time* requirement:
+> translation shells out to it), and the platform libraries listed below.
+> Typical flow for your own, legally obtained and already patched ROM:
+>
+> ```sh
+> cargo build --release -p recomp
+> mkdir scratch && cd scratch            # `build`, `runc` and `verify` use ./out
+> ../target/release/recomp build /path/to/rom.gba --ram
+> ../target/release/recomp verify /path/to/rom.gba --frames 600 --reuse
+> ../target/release/recomp play /path/to/rom.gba --stats --no-bios
+> ```
+>
+> `play` builds and caches its own library on first launch under
+> `~/.cache/gba-recomp/t<REV>/`; a new `TRANSLATION_REV` deletes older folders.
+> Recorded labels (optional) live in `~/.config/gba-recomp/labels/`, named by
+> the ROM's SHA-256, and are part of the cache name. `RECOMP_RTC_FORCE=1`
+> attaches the clock to ROMs without the Seiko signature, and
+> `RECOMP_RTC_EPOCH=<unix seconds>` freezes it for reproducible comparisons.
+> Run tests with `cargo test --release -p gba-core -p recomp-core -p armv4t`.
+> The upstream text follows.
+
 The workspace builds three user-facing binaries:
 
 - **`recomp`** — the recompiler CLI and play runtime (`crates/recomp`)
