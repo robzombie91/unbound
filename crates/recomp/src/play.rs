@@ -125,6 +125,162 @@ fn reset_audio_counters(streams: &Arc<Mutex<AudioStreams>>) {
     st.clipped = 0;
 }
 
+/// RECOMP_TRACE_PACING=1: once-a-second frame-pacing report on stderr.
+/// Diagnostic only; `None` (the default) costs one branch per tick and
+/// changes no behaviour. All timing uses the monotonic `Instant`.
+struct PaceTrace {
+    win_start: Instant,
+    last_enter: Option<Instant>,
+    last_exit: Option<Instant>,
+    enter_t: Instant,
+    last_present: Option<Instant>,
+    ticks: u32,
+    ticks_run: u32,
+    emu_frames: u32,
+    max_ft: u32,
+    presents: u32,
+    // seconds, summed over the window (and maxima)
+    t_emu: f64,
+    t_compose: f64,
+    t_present: f64,
+    t_present_max: f64,
+    t_sleep: f64,
+    t_body: f64,
+    t_outside: f64,
+    t_outside_max: f64,
+    tick_int_sum: f64,
+    tick_int_max: f64,
+    pres_int_sum: f64,
+    pres_int_max: f64,
+    pres_int_n: u32,
+    fill_sum: u64,
+    fill_min: usize,
+    fill_n: u32,
+}
+
+impl PaceTrace {
+    fn new() -> Self {
+        let now = Instant::now();
+        PaceTrace {
+            win_start: now,
+            last_enter: None,
+            last_exit: None,
+            enter_t: now,
+            last_present: None,
+            ticks: 0,
+            ticks_run: 0,
+            emu_frames: 0,
+            max_ft: 0,
+            presents: 0,
+            t_emu: 0.0,
+            t_compose: 0.0,
+            t_present: 0.0,
+            t_present_max: 0.0,
+            t_sleep: 0.0,
+            t_body: 0.0,
+            t_outside: 0.0,
+            t_outside_max: 0.0,
+            tick_int_sum: 0.0,
+            tick_int_max: 0.0,
+            pres_int_sum: 0.0,
+            pres_int_max: 0.0,
+            pres_int_n: 0,
+            fill_sum: 0,
+            fill_min: usize::MAX,
+            fill_n: 0,
+        }
+    }
+
+    fn enter(&mut self, now: Instant, fill: Option<usize>) {
+        if let Some(x) = self.last_exit {
+            let d = (now - x).as_secs_f64();
+            self.t_outside += d;
+            self.t_outside_max = self.t_outside_max.max(d);
+        }
+        if let Some(e) = self.last_enter {
+            let d = (now - e).as_secs_f64();
+            self.tick_int_sum += d;
+            self.tick_int_max = self.tick_int_max.max(d);
+        }
+        self.last_enter = Some(now);
+        self.enter_t = now;
+        self.ticks += 1;
+        if let Some(f) = fill {
+            self.fill_sum += f as u64;
+            self.fill_min = self.fill_min.min(f);
+            self.fill_n += 1;
+        }
+    }
+
+    /// Record the frame loop: `ran` frames emulated in `dt` seconds.
+    fn frames(&mut self, ran: u32, dt: f64) {
+        self.t_emu += dt;
+        self.emu_frames += ran;
+        if ran > 0 {
+            self.ticks_run += 1;
+            self.max_ft = self.max_ft.max(ran);
+        }
+    }
+
+    fn present(&mut self, start: Instant, compose: f64, dt: f64) {
+        self.t_compose += compose;
+        self.t_present += dt;
+        self.t_present_max = self.t_present_max.max(dt);
+        self.presents += 1;
+        if let Some(l) = self.last_present {
+            let d = (start - l).as_secs_f64();
+            self.pres_int_sum += d;
+            self.pres_int_max = self.pres_int_max.max(d);
+            self.pres_int_n += 1;
+        }
+        self.last_present = Some(start);
+    }
+
+    fn exit(&mut self, now: Instant) {
+        self.t_body += (now - self.enter_t).as_secs_f64();
+        self.last_exit = Some(now);
+        let wall = (now - self.win_start).as_secs_f64();
+        if wall < 1.0 {
+            return;
+        }
+        let ms = |x: f64| x * 1e3;
+        let per = |n: u32, d: u32| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+        let other = self.t_body - self.t_emu - self.t_compose - self.t_present - self.t_sleep;
+        eprintln!(
+            "pace: emu {:.1}/s present {:.1}/s ticks {:.0}/s | frames/tick(run) avg {:.2} max {} | \
+             present call avg {:.2} max {:.2} ms | present gap avg {:.1} max {:.1} ms | \
+             tick gap avg {:.1} max {:.1} ms | audio fill avg {} min {} | \
+             ms/s: emu {:.0} compose {:.0} present {:.0} sleep {:.0} body-other {:.0} outside {:.0} (outside max {:.1} ms)",
+            self.emu_frames as f64 / wall,
+            self.presents as f64 / wall,
+            self.ticks as f64 / wall,
+            per(self.emu_frames, self.ticks_run),
+            self.max_ft,
+            ms(self.t_present) / self.presents.max(1) as f64,
+            ms(self.t_present_max),
+            ms(self.pres_int_sum) / self.pres_int_n.max(1) as f64,
+            ms(self.pres_int_max),
+            ms(self.tick_int_sum) / self.ticks.saturating_sub(1).max(1) as f64,
+            ms(self.tick_int_max),
+            self.fill_sum / self.fill_n.max(1) as u64,
+            if self.fill_n == 0 { 0 } else { self.fill_min },
+            ms(self.t_emu) / wall,
+            ms(self.t_compose) / wall,
+            ms(self.t_present) / wall,
+            ms(self.t_sleep) / wall,
+            ms(other) / wall,
+            ms(self.t_outside) / wall,
+            ms(self.t_outside_max),
+        );
+        let (last_exit, last_enter, last_present) = (self.last_exit, self.last_enter, self.last_present);
+        *self = PaceTrace::new();
+        self.win_start = now;
+        self.last_exit = last_exit;
+        self.last_enter = last_enter;
+        self.last_present = last_present;
+    }
+}
+
 /// All play-session state. Pre-window state is built in [`cmd_play`] and moved
 /// in; the window, GPU presenter, and software-blit surface are created in
 /// [`ApplicationHandler::resumed`] (window creation is only valid once the
@@ -192,6 +348,8 @@ struct PlayApp {
     audio_consumed_last: u64,
     audio_stalls: u8,
     audio_retry: Option<Instant>,
+    /// RECOMP_TRACE_PACING diagnostic (None = off, the default).
+    pace: Option<PaceTrace>,
 
     /// A fatal error raised inside a callback; surfaced after `run_app`.
     error: Option<String>,
@@ -691,6 +849,15 @@ impl ApplicationHandler for PlayApp {
         if self.window.is_none() {
             return;
         }
+        if self.pace.is_some() {
+            let fill = self.stream.is_some().then(|| {
+                let st = self.streams.lock().unwrap();
+                (st.mixed.len() / 2).min(st.psg.len() / 2)
+            });
+            if let Some(p) = self.pace.as_mut() {
+                p.enter(Instant::now(), fill);
+            }
+        }
 
         // Pointer policy, reconciled live: visible in windowed mode (users
         // need it to drag/resize/close the window) and while the pause menu is
@@ -839,6 +1006,7 @@ impl ApplicationHandler for PlayApp {
         // server throttling. Without a device, wall-clock pace at the hardware
         // frame rate (handled below).
         let mut ran = 0u32;
+        let loop_t0 = self.pace.is_some().then(Instant::now);
         while ran < 4 {
             if self.stream.is_some() {
                 // Both rings are live (the menu can crossfade between them), so
@@ -857,6 +1025,9 @@ impl ApplicationHandler for PlayApp {
             ran += 1;
             self.run_one_frame();
         }
+        if let (Some(t0), Some(p)) = (loop_t0, self.pace.as_mut()) {
+            p.frames(ran, t0.elapsed().as_secs_f64());
+        }
 
         // Once both rings first reach target, the buffer has primed: discard
         // the cold-start underruns so they don't report as a defect.
@@ -874,7 +1045,12 @@ impl ApplicationHandler for PlayApp {
         if ran == 0 {
             // Ring is full: let the device drain a little before the next tick.
             // (winit pumps OS events between ticks; no explicit pump needed.)
+            let sl_t0 = Instant::now();
             std::thread::sleep(Duration::from_millis(2));
+            if let Some(p) = self.pace.as_mut() {
+                p.t_sleep += sl_t0.elapsed().as_secs_f64();
+                p.exit(Instant::now());
+            }
             return;
         }
         if self.stream.is_none() {
@@ -889,8 +1065,15 @@ impl ApplicationHandler for PlayApp {
 
         // Resolve the visible image (temporal response + color LUT) and
         // present it (downstream of production, never the pacing source).
+        let pc_t0 = Instant::now();
         self.temporal.compose(&self.lut, &mut self.rgba);
+        let pc_t1 = Instant::now();
         self.present_rgba();
+        if let Some(p) = self.pace.as_mut() {
+            let pc_t2 = Instant::now();
+            p.present(pc_t1, (pc_t1 - pc_t0).as_secs_f64(), (pc_t2 - pc_t1).as_secs_f64());
+            p.exit(pc_t2);
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1258,6 +1441,7 @@ Place your own dump as gba_bios.bin next to the executable:\n  {}",
         audio_consumed_last: 0,
         audio_stalls: 0,
         audio_retry: None,
+        pace: std::env::var_os("RECOMP_TRACE_PACING").map(|_| PaceTrace::new()),
         error: None,
     };
 
