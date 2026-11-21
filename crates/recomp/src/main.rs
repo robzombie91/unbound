@@ -63,6 +63,7 @@ fn main() -> ExitCode {
         Some("labels") => cmd_labels(&args[1..]),
         Some("doctor") => doctor::cmd_doctor(&args[1..]),
         Some("prepare") => doctor::cmd_prepare(&args[1..]),
+        Some("builds") => doctor::cmd_builds(&args[1..]),
         // A packaged binary (manifest beside the executable) plays its
         // pinned title when launched bare — double-click behavior.
         None if packfile::load().is_some() => play::cmd_play(&[]),
@@ -101,6 +102,11 @@ or the recorder's accumulator) contribute extra entry-point seeds automatically.
     ], "Read-only status: translation revision, C compiler, config/cache paths, and for a ROM its \
 validity, SHA-256, save file and whether a compatible native library is cached (and its block count). \
 Uses play's own cache-key logic, so the answer is what play would do."),
+    ("builds", "recomp builds [<rom>] [--json] [--bios file] [--no-bios] [--gamedb file]", &[
+        "--json    one JSON object on stdout (schema 1), for frontends",
+    ], "Read-only list of every cached translation library: its cache-key parts (ROM sha256, label \
+set, BIOS, EWRAM), size, date, whether this runtime can load it, which one `play` would use for the \
+ROM, and the recorded build facts (or null where none were recorded). Also the cache's disk usage."),
     ("prepare", "recomp prepare <rom> [--status] [--rebuild] [--bios file] [--no-bios] [--gamedb file]", &[
         "--status     progress as STATUS lines on stdout; ends with `STATUS ready <blocks> built|reused`",
         "--rebuild    discard the cached library first",
@@ -1061,6 +1067,10 @@ fn status_line(s: &str) {
 /// (halt ordering vs following instructions — scanline-effect timing).
 const TRANSLATION_REV: u32 = 8; // was 7: word-wise RAM guard hash; 7 was 6: ROM mirror 0x09 translatable
 
+/// Set by `prepare --rebuild`: build even though a library exists. The old
+/// one is replaced atomically only after the new one is complete.
+static FORCE_REBUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Locate (or build) the cached native translation for this image.
 /// Cache key is the ROM's SHA-256 under the `TRANSLATION_REV` directory,
 /// so stale natives can never load; superseded revision dirs are swept.
@@ -1157,8 +1167,7 @@ fn ensure_native(
         }
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let lib_str = lib_path.to_str().ok_or("non-UTF8 cache path")?;
-    if !lib_path.is_file() {
+    if FORCE_REBUILD.load(std::sync::atomic::Ordering::Relaxed) || !lib_path.is_file() {
         // Superseded translations of this image (older label sets) can
         // never be loaded again — sweep them before building anew.
         // Same suffix family only, so normal and experimental entries
@@ -1172,7 +1181,10 @@ fn ensure_native(
                     .is_some_and(|r| {
                         r.starts_with('.') || r.starts_with("-l") || r.starts_with("-g")
                     });
-                if stale {
+                // The library being rebuilt stays in place until its
+                // replacement is complete (renamed over it).
+                let current = e.path() == lib_path || e.path() == lib_path.with_extension("build-meta");
+                if stale && !current {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1201,13 +1213,26 @@ fn ensure_native(
                 &file_source
             }
         };
-        build_dylib(
+        // Build under a temporary name and rename on success, so an
+        // interrupted or failed build can never leave a half-written
+        // library at the name `play` would trust. Leftovers of earlier
+        // interrupted attempts at this key are removed first.
+        let key_stem = lib_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        doctor::clean_build_leftovers(&dir, &key_stem);
+        let tmp_lib = dir.join(format!("{key_stem}.building.{LIB_EXT}"));
+        let tmp_str = tmp_lib.to_str().ok_or("non-UTF8 cache path")?;
+        let started = std::time::SystemTime::now();
+        let t0 = std::time::Instant::now();
+        let report = build_dylib(
             rom_path,
             true,
             bios,
             label_source,
             from_gamedb.is_some(),
-            lib_str,
+            tmp_str,
             &mut |pct, msg| {
                 if status {
                     status_line(&format!("building {pct} {msg}"));
@@ -1216,6 +1241,20 @@ fn ensure_native(
                 }
             },
         )?;
+        std::fs::rename(&tmp_lib, &lib_path)
+            .map_err(|e| format!("{}: {e}", lib_path.display()))?;
+        doctor::write_build_meta(
+            &lib_path,
+            &sha,
+            started,
+            t0.elapsed(),
+            &report,
+            &Compiler::detect().describe(),
+            if from_gamedb.is_some() { "gamedb" } else if label_entries > 0 { "files" } else { "none" },
+            label_entries,
+            !suffix.is_empty() && suffix.contains("-e"),
+            bios.is_some(),
+        );
         if !status {
             eprintln!();
         }
@@ -1900,7 +1939,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         &mut term_progress,
     );
     eprintln!();
-    r
+    r.map(|_| ())
 }
 
 /// The build pipeline behind `cmd_build`, parameterized on the output
@@ -1917,7 +1956,7 @@ fn build_dylib(
     exhaustive: bool,
     lib_path: &str,
     progress: &mut dyn FnMut(u8, &str),
-) -> Result<(), String> {
+) -> Result<recomp_core::BuildReport, String> {
     let rom = std::fs::read(rom_path).map_err(|e| format!("{rom_path}: {e}"))?;
 
     // Phase budget, weighted by image size: bigger images spend nearly
@@ -2185,8 +2224,7 @@ run play/runc --record-labels to capture one"
     // pipeline did.
     let cc = Compiler::detect();
     eprintln!("compiler: {}", cc.describe());
-    build_library(&view, &seeds, &cc, Path::new(lib_path), prof_end, progress)?;
-    Ok(())
+    build_library(&view, &seeds, &cc, Path::new(lib_path), prof_end, progress)
 }
 
 type BlockFn = extern "C" fn(*const gba_core::capi::RtApi, *mut std::ffi::c_void) -> u32;

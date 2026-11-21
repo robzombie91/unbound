@@ -311,11 +311,9 @@ pub fn cmd_prepare(args: &[String]) -> Result<(), String> {
         .map(|p| gamedb::GameDb::open(Path::new(p)))
         .transpose()?;
     let plan = native_plan(&rp, &rom, bios.as_deref(), gamedb.as_ref())?;
-    if o.rebuild && plan.lib_path.is_file() {
-        std::fs::remove_file(&plan.lib_path)
-            .map_err(|e| format!("{}: {e}", plan.lib_path.display()))?;
-    }
-    let reused = plan.lib_path.is_file();
+    // A rebuild keeps the existing library until the new one is complete.
+    super::FORCE_REBUILD.store(o.rebuild, std::sync::atomic::Ordering::Relaxed);
+    let reused = plan.lib_path.is_file() && !o.rebuild;
     let (_lib, table) = ensure_native(&rp, &rom, o.status, bios.as_deref(), gamedb.as_ref())?;
     if o.status {
         status_line(&format!("ready {} {}", table.len, if reused { "reused" } else { "built" }));
@@ -345,5 +343,349 @@ mod tests {
         assert!(rom_problem(&[0u8; 10]).is_some());
         assert!(rom_problem(&vec![0u8; 0x100]).is_none());
         assert!(rom_problem(&vec![0u8; (32 << 20) + 1]).is_some());
+    }
+}
+
+// ------------------------------------------------------------ build records
+
+/// Remove what an interrupted or failed earlier attempt at this cache key
+/// left behind: `<key>.building*` artifacts and `<key>.<n>.{c,o}` units.
+/// Finished libraries and other keys are never touched.
+pub fn clean_build_leftovers(dir: &Path, key_stem: &str) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(key_stem).and_then(|r| r.strip_prefix('.')) else {
+            continue;
+        };
+        let unit = rest
+            .split_once('.')
+            .is_some_and(|(n, ext)| n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() && (ext == "c" || ext == "o"));
+        if rest.starts_with("building") || unit {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn unix_secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Record what a finished build was, next to its library, as `key=value`
+/// lines. Only facts the build actually knew are written.
+#[allow(clippy::too_many_arguments)]
+pub fn write_build_meta(
+    lib: &Path,
+    rom_sha: &str,
+    started: std::time::SystemTime,
+    took: std::time::Duration,
+    report: &recomp_core::BuildReport,
+    compiler: &str,
+    label_source: &str,
+    label_entries: usize,
+    ewram: bool,
+    real_bios: bool,
+) {
+    let text = format!(
+        "schema=1\nrom_sha256={rom_sha}\ntranslation_rev={TRANSLATION_REV}\nruntime_version={}\n\
+started_unix={}\nfinished_unix={}\nduration_ms={}\nblocks={}\ninstructions={}\nunits={}\n\
+compiler={}\nram_profile=true\nlabel_source={label_source}\nlabel_entries={label_entries}\n\
+ewram={ewram}\nreal_bios={real_bios}\n",
+        env!("CARGO_PKG_VERSION"),
+        unix_secs(started),
+        unix_secs(started + took),
+        took.as_millis(),
+        report.blocks,
+        report.instrs,
+        report.units,
+        compiler.replace('\n', " "),
+    );
+    // Best effort: a missing record must never fail a good build.
+    let _ = std::fs::write(lib.with_extension("build-meta"), text);
+}
+
+fn meta_json(path: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else { return "null".into() };
+    const NUMERIC: [&str; 9] = [
+        "schema", "translation_rev", "started_unix", "finished_unix", "duration_ms", "blocks",
+        "instructions", "units", "label_entries",
+    ];
+    const BOOLS: [&str; 3] = ["ram_profile", "ewram", "real_bios"];
+    let mut parts = Vec::new();
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let val = if NUMERIC.contains(&k) && v.parse::<u64>().is_ok() {
+            v.to_string()
+        } else if BOOLS.contains(&k) && (v == "true" || v == "false") {
+            v.to_string()
+        } else {
+            js(v)
+        };
+        parts.push(format!("{}:{val}", js(k)));
+    }
+    if parts.is_empty() {
+        "null".into()
+    } else {
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+struct Key {
+    sha: String,
+    ewram: bool,
+    bios8: Option<String>,
+    label_kind: &'static str,
+    digest: Option<String>,
+}
+
+/// `<sha256>[-e][-b<8 hex>][-l|-g<8 hex>]`, as `ensure_native` composes it.
+fn parse_key(stem: &str) -> Option<Key> {
+    let (sha, mut rest) = (stem.get(..64)?, stem.get(64..)?);
+    if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut k = Key { sha: sha.to_string(), ewram: false, bios8: None, label_kind: "none", digest: None };
+    let hex8 = |s: &str| s.len() >= 8 && s.as_bytes()[..8].iter().all(|b| b.is_ascii_hexdigit());
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("-e") {
+            k.ewram = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("-b").filter(|r| hex8(r)) {
+            k.bios8 = Some(r[..8].to_string());
+            rest = &r[8..];
+        } else if let Some(r) = rest.strip_prefix("-l").filter(|r| hex8(r)) {
+            k.label_kind = "files";
+            k.digest = Some(r[..8].to_string());
+            rest = &r[8..];
+        } else if let Some(r) = rest.strip_prefix("-g").filter(|r| hex8(r)) {
+            k.label_kind = "gamedb";
+            k.digest = Some(r[..8].to_string());
+            rest = &r[8..];
+        } else {
+            return None;
+        }
+    }
+    Some(k)
+}
+
+fn dir_bytes(p: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => total += dir_bytes(&e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+fn mtime(p: &Path) -> String {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .map(|t| unix_secs(t).to_string())
+        .unwrap_or_else(|_| "null".into())
+}
+
+/// `recomp builds [<rom>] [--json]`: every translation library in the
+/// cache, what is known about it, and whether this runtime can use it.
+pub fn cmd_builds(args: &[String]) -> Result<(), String> {
+    let o = parse(args)?;
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("gba-recomp");
+    let mut warnings: Vec<String> = Vec::new();
+
+    // The library `play` would use for the selected ROM (the runtime's
+    // own key logic), when a valid ROM was named.
+    let mut selected: Option<PathBuf> = None;
+    let mut rom_sha: Option<String> = None;
+    if let Some(rp) = &o.rom {
+        match std::fs::read(rp) {
+            Ok(rom) if rom_problem(&rom).is_none() => {
+                let bios = resolve_bios(o.no_bios, o.bios.as_deref()).unwrap_or(None);
+                let gamedb = o.gamedb.as_deref().and_then(|p| gamedb::GameDb::open(Path::new(p)).ok());
+                match native_plan(rp, &rom, bios.as_deref(), gamedb.as_ref()) {
+                    Ok(p) => {
+                        rom_sha = Some(p.sha.clone());
+                        selected = Some(p.lib_path);
+                    }
+                    Err(e) => warnings.push(format!("cache key: {e}")),
+                }
+            }
+            Ok(_) => warnings.push(format!("{rp}: not a valid GBA image")),
+            Err(e) => warnings.push(format!("{rp}: {e}")),
+        }
+    }
+
+    let mut builds: Vec<String> = Vec::new();
+    let mut inter: Vec<String> = Vec::new();
+    let (mut lib_bytes, mut inter_bytes, mut obsolete_bytes) = (0u64, 0u64, 0u64);
+    let mut rev_dirs: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(n) = name.strip_prefix('t').and_then(|d| d.parse::<u32>().ok()) {
+                if e.path().is_dir() {
+                    rev_dirs.push((n, e.path()));
+                }
+            }
+        }
+    }
+    rev_dirs.sort();
+    for (rev, dir) in &rev_dirs {
+        let current_rev = *rev == TRANSLATION_REV;
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut files: Vec<_> = rd.flatten().collect();
+        files.sort_by_key(|e| e.file_name());
+        for e in files {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let is_lib = name.ends_with(&format!(".{LIB_EXT}")) && !name.contains(".building.");
+            if is_lib {
+                let stem = name.trim_end_matches(&format!(".{LIB_EXT}")).to_string();
+                let Some(key) = parse_key(&stem) else {
+                    warnings.push(format!("unrecognised library name {name}"));
+                    continue;
+                };
+                let is_sel = selected.as_deref() == Some(path.as_path());
+                let same_rom = rom_sha.as_deref() == Some(key.sha.as_str());
+                let status = if !current_rev {
+                    "obsolete"
+                } else if is_sel {
+                    "selected"
+                } else if same_rom {
+                    "superseded"
+                } else {
+                    "available"
+                };
+                let (mut compat, mut blocks, mut err) = ("null".to_string(), "null".to_string(), "null".to_string());
+                if current_rev {
+                    match super::load_native(&path) {
+                        Ok((_l, t)) => {
+                            compat = "true".into();
+                            blocks = t.len.to_string();
+                        }
+                        Err(e) => {
+                            compat = "false".into();
+                            err = js(&e);
+                        }
+                    }
+                } else {
+                    compat = "false".into();
+                    err = js(&format!(
+                        "built by translation revision {rev}; this runtime loads revision {TRANSLATION_REV}"
+                    ));
+                }
+                lib_bytes += size;
+                if status == "obsolete" || status == "superseded" {
+                    obsolete_bytes += size;
+                }
+                builds.push(format!(
+                    "{{\"path\":{},\"file\":{},\"rev\":{rev},\"current_rev\":{current_rev},\
+\"sha256\":{},\"ewram\":{},\"bios8\":{},\"label_kind\":{},\"label_digest\":{},\"size\":{size},\
+\"mtime\":{},\"for_selected_rom\":{same_rom},\"selected\":{is_sel},\"status\":{},\
+\"compatible\":{compat},\"blocks\":{blocks},\"load_error\":{err},\"meta\":{}}}",
+                    jpath(&path),
+                    js(&name),
+                    js(&key.sha),
+                    key.ewram,
+                    key.bios8.as_deref().map(js).unwrap_or_else(|| "null".into()),
+                    js(key.label_kind),
+                    key.digest.as_deref().map(js).unwrap_or_else(|| "null".into()),
+                    mtime(&path),
+                    js(status),
+                    meta_json(&path.with_extension("build-meta")),
+                ));
+            } else if name.ends_with(".build-meta") {
+                // belongs to a library; counted with "other" below
+            } else if name.ends_with(".c") || name.ends_with(".o") || name.contains(".building") {
+                inter_bytes += size;
+                if !current_rev {
+                    obsolete_bytes += size;
+                }
+                inter.push(format!(
+                    "{{\"path\":{},\"file\":{},\"size\":{size},\"mtime\":{}}}",
+                    jpath(&path),
+                    js(&name),
+                    mtime(&path)
+                ));
+            }
+        }
+    }
+    let logs_dir = base.join("build-logs");
+    let logs_bytes = dir_bytes(&logs_dir);
+    let total = dir_bytes(&base);
+    if o.json {
+        println!(
+            "{{\"schema\":1,\"recomp_version\":{},\"translation_rev\":{},\"cache\":{},\"logs_dir\":{},\
+\"selected\":{},\"rom_sha256\":{},\"builds\":[{}],\"intermediates\":[{}],\
+\"usage\":{{\"total\":{total},\"libraries\":{lib_bytes},\"intermediates\":{inter_bytes},\"logs\":{logs_bytes},\"obsolete\":{obsolete_bytes}}},\
+\"warnings\":{}}}",
+            js(env!("CARGO_PKG_VERSION")),
+            TRANSLATION_REV,
+            jpath(&base),
+            jpath(&logs_dir),
+            jopt(selected.as_deref()),
+            rom_sha.as_deref().map(js).unwrap_or_else(|| "null".into()),
+            builds.join(","),
+            inter.join(","),
+            jlist(&warnings),
+        );
+    } else {
+        println!("cache {} (translation revision {TRANSLATION_REV})", base.display());
+        println!("{} libraries, {} intermediate files, {total} bytes", builds.len(), inter.len());
+        for b in &builds {
+            println!("{b}");
+        }
+    }
+    Ok(())
+
+    const SHA: &str = "7aa25bbf568f7cfcf6ee1cf2e9e6ff637350b3d0705c2375cabb6baa7d9739f7";
+
+    #[test]
+    fn cache_keys_parse_every_suffix_combination() {
+        let k = parse_key(SHA).unwrap();
+        assert_eq!((k.label_kind, k.ewram, k.bios8.is_none(), k.digest.is_none()), ("none", false, true, true));
+        let k = parse_key(&format!("{SHA}-l60b27039")).unwrap();
+        assert_eq!((k.label_kind, k.digest.as_deref()), ("files", Some("60b27039")));
+        let k = parse_key(&format!("{SHA}-e-b0123abcd-g00ff00ff")).unwrap();
+        assert!(k.ewram);
+        assert_eq!((k.bios8.as_deref(), k.label_kind, k.digest.as_deref()), (Some("0123abcd"), "gamedb", Some("00ff00ff")));
+        assert!(parse_key("short").is_none());
+        assert!(parse_key(&format!("{SHA}-zzz")).is_none());
+        assert!(parse_key(&format!("{SHA}-lXYZ12345")).is_none());
+    }
+
+    #[test]
+    fn leftovers_removed_but_libraries_and_other_keys_kept() {
+        let d = std::env::temp_dir().join(format!("recomp-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in [
+            "K.so", "K.build-meta", "K.building.so", "K.building.0.c", "K.0.c", "K.12.o", "K.x.c", "K2.0.c", "J.0.c",
+        ] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        clean_build_leftovers(&d, "K");
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, vec!["J.0.c", "K.build-meta", "K.so", "K.x.c", "K2.0.c"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn meta_becomes_typed_json_and_bad_files_become_null() {
+        let d = std::env::temp_dir().join(format!("recomp-meta-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("m.build-meta");
+        std::fs::write(&f, "schema=1\nblocks=42\ncompiler=cc \"x\"\nram_profile=true\nduration_ms=abc\n").unwrap();
+        let j = meta_json(&f);
+        assert!(j.contains("\"blocks\":42") && j.contains("\"ram_profile\":true"));
+        assert!(j.contains("\"duration_ms\":\"abc\""), "non-numeric stays a string, never invented as a number");
+        assert!(j.contains("cc \\\"x\\\""));
+        assert_eq!(meta_json(&d.join("missing")), "null");
+        let _ = std::fs::remove_dir_all(d);
     }
 }
