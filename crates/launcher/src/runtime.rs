@@ -1,0 +1,431 @@
+//! The launcher's only door to the recompilation runtime.
+//!
+//! Everything the launcher knows about ROM validity, cache keys, paths and
+//! compilers comes from `recomp doctor --json`; builds and play sessions
+//! are child `recomp` processes speaking the `STATUS` line protocol on
+//! stdout. Nothing here re-derives cache keys or path layouts.
+
+use std::ffi::OsString;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+// ---------------------------------------------------------------- doctor
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompilerInfo {
+    pub found: bool,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RomInfo {
+    pub path: PathBuf,
+    pub exists: bool,
+    pub valid: bool,
+    pub size: u64,
+    pub sha256: String,
+    pub header_title: String,
+    pub game_code: String,
+    pub save_path: Option<PathBuf>,
+    pub save_exists: bool,
+    pub save_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeInfo {
+    pub library: PathBuf,
+    pub present: bool,
+    /// `None` when there is no library to test.
+    pub compatible: Option<bool>,
+    pub blocks: Option<u64>,
+    pub load_error: Option<String>,
+    pub label_source: String,
+    pub label_entries: u64,
+    pub recorded_labels_present: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doctor {
+    pub version: String,
+    pub translation_rev: u32,
+    pub compiler: CompilerInfo,
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub portable: bool,
+    pub rom: Option<RomInfo>,
+    pub native: Option<NativeInfo>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().map(s).collect())
+        .unwrap_or_default()
+}
+
+impl Doctor {
+    pub fn parse(text: &str) -> Result<Doctor, String> {
+        let v: Value =
+            serde_json::from_str(text).map_err(|e| format!("unreadable doctor output: {e}"))?;
+        if v["schema"].as_u64() != Some(1) {
+            return Err("this launcher does not understand that recomp's doctor output \
+(schema mismatch): rebuild both from the same source"
+                .into());
+        }
+        let rom = v["rom"].is_object().then(|| {
+            let r = &v["rom"];
+            RomInfo {
+                path: PathBuf::from(s(&r["path"])),
+                exists: r["exists"].as_bool().unwrap_or(false),
+                valid: r["valid"].as_bool().unwrap_or(false),
+                size: r["size"].as_u64().unwrap_or(0),
+                sha256: s(&r["sha256"]),
+                header_title: s(&r["header_title"]),
+                game_code: s(&r["game_code"]),
+                save_path: r["save_path"].as_str().map(PathBuf::from),
+                save_exists: r["save_exists"].as_bool().unwrap_or(false),
+                save_size: r["save_size"].as_u64(),
+            }
+        });
+        let native = v["native"].is_object().then(|| {
+            let n = &v["native"];
+            NativeInfo {
+                library: PathBuf::from(s(&n["library"])),
+                present: n["present"].as_bool().unwrap_or(false),
+                compatible: n["compatible"].as_bool(),
+                blocks: n["blocks"].as_u64(),
+                load_error: n["load_error"].as_str().map(str::to_string),
+                label_source: s(&n["label_source"]),
+                label_entries: n["label_entries"].as_u64().unwrap_or(0),
+                recorded_labels_present: n["recorded_labels_present"].as_bool().unwrap_or(false),
+            }
+        });
+        Ok(Doctor {
+            version: s(&v["recomp_version"]),
+            translation_rev: v["translation_rev"].as_u64().unwrap_or(0) as u32,
+            compiler: CompilerInfo {
+                found: v["compiler"]["found"].as_bool().unwrap_or(false),
+                description: s(&v["compiler"]["description"]),
+            },
+            config_dir: PathBuf::from(s(&v["paths"]["config"])),
+            cache_dir: PathBuf::from(s(&v["paths"]["cache"])),
+            portable: v["portable"].as_bool().unwrap_or(false),
+            rom,
+            native,
+            errors: strings(&v["errors"]),
+            warnings: strings(&v["warnings"]),
+        })
+    }
+
+    /// True when a cached library exists and loads in this runtime.
+    pub fn native_ready(&self) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|n| n.present && n.compatible == Some(true))
+    }
+}
+
+// ---------------------------------------------------------------- jobs
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    /// `recomp prepare`: build or reuse the library, then stop.
+    Build { rebuild: bool },
+    /// `recomp play`: builds first when needed, then runs the game.
+    Play,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Real build progress as reported by the runtime (0..=1) and its phase.
+    Progress(f32, String),
+    Ready { blocks: u64, reused: bool },
+    Playing,
+    Log(String),
+    Exited { success: bool, code: Option<i32> },
+}
+
+/// One `STATUS ...` line (without the prefix) to an event.
+pub fn parse_status(rest: &str) -> Option<Event> {
+    let rest = rest.trim();
+    if rest == "playing" {
+        return Some(Event::Playing);
+    }
+    if let Some(r) = rest.strip_prefix("building ") {
+        let r = r.trim();
+        let (pct, label) = r.split_once(' ').unwrap_or((r, ""));
+        let p: f32 = pct.parse().ok()?;
+        return Some(Event::Progress((p / 100.0).clamp(0.0, 1.0), label.trim().to_string()));
+    }
+    if let Some(r) = rest.strip_prefix("ready ") {
+        let mut it = r.split_whitespace();
+        let blocks = it.next()?.parse().ok()?;
+        let reused = it.next() == Some("reused");
+        return Some(Event::Ready { blocks, reused });
+    }
+    None
+}
+
+pub struct Job {
+    pub kind: JobKind,
+    child: Child,
+    rx: Receiver<Event>,
+    readers: Arc<AtomicUsize>,
+    exited: bool,
+}
+
+fn pump<R: std::io::Read + Send + 'static>(
+    r: R,
+    tx: Sender<Event>,
+    live: Arc<AtomicUsize>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    parse: bool,
+) {
+    live.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(r).lines().map_while(Result::ok) {
+            let ev = match (parse, line.strip_prefix("STATUS ")) {
+                (true, Some(rest)) => parse_status(rest).unwrap_or(Event::Log(line)),
+                _ => Event::Log(line),
+            };
+            if tx.send(ev).is_err() {
+                break;
+            }
+            if let Some(w) = &wake {
+                w();
+            }
+        }
+        live.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+impl Job {
+    /// Collect new events. After the child has exited and both pipes are
+    /// drained, one final `Exited` is delivered.
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut out: Vec<Event> = self.rx.try_iter().collect();
+        if !self.exited {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                if self.readers.load(Ordering::SeqCst) == 0 {
+                    out.extend(self.rx.try_iter());
+                    self.exited = true;
+                    out.push(Event::Exited { success: status.success(), code: status.code() });
+                }
+            }
+        }
+        out
+    }
+
+    /// Stop the child (the user's Cancel, or the launcher closing).
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- runtime
+
+pub struct Runtime {
+    bin: PathBuf,
+    gamedb: Option<PathBuf>,
+}
+
+impl Runtime {
+    pub fn new(bin: PathBuf, gamedb: Option<PathBuf>) -> Self {
+        Self { bin, gamedb }
+    }
+
+    /// The same flags go to doctor, prepare and play, so all three agree
+    /// on the cache key.
+    fn common(&self) -> Vec<OsString> {
+        let mut v = Vec::new();
+        if let Some(db) = &self.gamedb {
+            v.push("--gamedb".into());
+            v.push(db.into());
+        }
+        v
+    }
+
+    pub fn doctor(&self, rom: Option<&Path>) -> Result<Doctor, String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("doctor").arg("--json").args(self.common());
+        if let Some(r) = rom {
+            cmd.arg(r);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} doctor failed: {}",
+                self.bin.display(),
+                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message")
+            ));
+        }
+        Doctor::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    pub fn spawn(
+        &self,
+        kind: JobKind,
+        rom: &Path,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Job, String> {
+        let mut cmd = Command::new(&self.bin);
+        match kind {
+            JobKind::Build { rebuild } => {
+                cmd.arg("prepare").arg("--status");
+                if rebuild {
+                    cmd.arg("--rebuild");
+                }
+            }
+            JobKind::Play => {
+                cmd.arg("play").arg("--status");
+                // Unbound reads its clock chip; this ROM has no Seiko
+                // signature, so the runtime must be told to attach it.
+                if std::env::var_os("RECOMP_RTC_FORCE").is_none() {
+                    cmd.env("RECOMP_RTC_FORCE", "1");
+                }
+            }
+        }
+        cmd.args(self.common()).arg(rom);
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to start {}: {e}", self.bin.display()))?;
+        let (tx, rx) = channel();
+        let readers = Arc::new(AtomicUsize::new(0));
+        if let Some(o) = child.stdout.take() {
+            pump(o, tx.clone(), readers.clone(), wake.clone(), true);
+        }
+        if let Some(e) = child.stderr.take() {
+            pump(e, tx, readers.clone(), wake, false);
+        }
+        Ok(Job { kind, child, rx, readers, exited: false })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOCTOR: &str = r#"{"schema":1,"recomp_version":"0.2.0","translation_rev":8,
+"lib_ext":"so","compiler":{"kind":"system","found":true,"description":"system compiler (/usr/bin/cc)"},
+"bios":{"path":null,"used":false},
+"paths":{"config":"/c/gba-recomp","cache":"/k/gba-recomp","cache_rev":"/k/gba-recomp/t8","labels":"/c/gba-recomp/labels"},
+"portable":false,
+"rom":{"path":"/r/U.gba","exists":true,"valid":true,"size":33554432,"sha256":"7aa2","header_title":"POKEMON FIRE","game_code":"BPRE","save_path":"/r/U.sav","save_exists":true,"save_size":131072},
+"native":{"library":"/k/x.so","present":true,"size":54,"compatible":true,"blocks":165371,"load_error":null,"label_source":"files","label_entries":15439,"recorded_labels_path":"/c/l","recorded_labels_present":true},
+"errors":[],"warnings":["w1"]}"#;
+
+    #[test]
+    fn parses_full_report() {
+        let d = Doctor::parse(DOCTOR).unwrap();
+        assert_eq!(d.translation_rev, 8);
+        assert!(d.compiler.found && d.native_ready());
+        assert_eq!(d.native.as_ref().unwrap().blocks, Some(165371));
+        let r = d.rom.unwrap();
+        assert!(r.valid && r.save_exists);
+        assert_eq!(r.size, 33554432);
+        assert_eq!(d.warnings, vec!["w1"]);
+    }
+
+    #[test]
+    fn parses_report_without_rom_and_rejects_other_schema() {
+        let d = Doctor::parse(
+            r#"{"schema":1,"recomp_version":"x","translation_rev":8,"compiler":{"found":false,"description":"none"},
+"paths":{"config":"a","cache":"b"},"portable":false,"rom":null,"native":null,"errors":["no cc"],"warnings":[]}"#,
+        )
+        .unwrap();
+        assert!(d.rom.is_none() && d.native.is_none() && !d.compiler.found && !d.native_ready());
+        assert_eq!(d.errors, vec!["no cc"]);
+        assert!(Doctor::parse(r#"{"schema":2}"#).is_err());
+        assert!(Doctor::parse("not json").is_err());
+    }
+
+    #[test]
+    fn incompatible_library_is_not_ready() {
+        let t = DOCTOR.replace("\"compatible\":true", "\"compatible\":false");
+        assert!(!Doctor::parse(&t).unwrap().native_ready());
+    }
+
+    #[test]
+    fn status_lines() {
+        assert_eq!(parse_status("playing"), Some(Event::Playing));
+        assert_eq!(
+            parse_status("building 7 forging native code"),
+            Some(Event::Progress(0.07, "forging native code".into()))
+        );
+        assert_eq!(parse_status("building 100"), Some(Event::Progress(1.0, String::new())));
+        assert_eq!(
+            parse_status("ready 165371 reused"),
+            Some(Event::Ready { blocks: 165371, reused: true })
+        );
+        assert_eq!(
+            parse_status("ready 5 built"),
+            Some(Event::Ready { blocks: 5, reused: false })
+        );
+        assert_eq!(parse_status("building x"), None);
+        assert_eq!(parse_status("whatever"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_streams_status_and_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gbal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-recomp");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'STATUS building 10 charting'\necho 'cc: boom' >&2\n\
+             echo 'STATUS ready 42 built'\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = Runtime::new(fake, None);
+        let mut job = rt.spawn(JobKind::Build { rebuild: false }, Path::new("/x.gba"), None).unwrap();
+        let mut evs = Vec::new();
+        for _ in 0..200 {
+            evs.extend(job.poll());
+            if evs.iter().any(|e| matches!(e, Event::Exited { .. })) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(evs.contains(&Event::Progress(0.10, "charting".into())));
+        assert!(evs.contains(&Event::Log("cc: boom".into())));
+        assert!(evs.contains(&Event::Ready { blocks: 42, reused: false }));
+        assert_eq!(evs.last(), Some(&Event::Exited { success: false, code: Some(3) }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_binary_is_an_error_not_a_panic() {
+        let rt = Runtime::new(PathBuf::from("/nonexistent/recomp"), None);
+        assert!(rt.doctor(None).is_err());
+        assert!(rt.spawn(JobKind::Play, Path::new("/x.gba"), None).is_err());
+    }
+}

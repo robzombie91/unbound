@@ -329,3 +329,21 @@ pub fn cmd_prepare(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(js("a\"b\\c\nd\u{1}"), "\"a\\\"b\\\\c\\nd\\u0001\"");
+        assert_eq!(jlist(&["x".into(), "y\"".into()]), "[\"x\",\"y\\\"\"]");
+    }
+
+    #[test]
+    fn rom_size_rules() {
+        assert!(rom_problem(&[0u8; 10]).is_some());
+        assert!(rom_problem(&vec![0u8; 0x100]).is_none());
+        assert!(rom_problem(&vec![0u8; (32 << 20) + 1]).is_some());
+    }
+}

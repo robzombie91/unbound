@@ -16,16 +16,6 @@ pub fn pick_rom() -> Option<PathBuf> {
         .pick_file()
 }
 
-/// Open the system file picker for a BIOS image (first-launch setup).
-#[cfg(not(target_os = "android"))]
-pub fn pick_bios() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Select BIOS image (16 KB)")
-        .add_filter("BIOS image", &["bin", "rom"])
-        .add_filter("All files", &["*"])
-        .pick_file()
-}
-
 /// Per-user config/state directory (created on first use).
 pub fn config_dir() -> Option<PathBuf> {
     let dir = dirs::config_dir()?.join("gba-recomp");
@@ -65,7 +55,7 @@ pub fn recomp_version() -> Option<String> {
 
 /// Locate the `recomp` binary: $GBA_RECOMP_BIN, next to this executable,
 /// then $PATH.
-fn recomp_bin() -> Result<PathBuf, String> {
+pub fn recomp_bin() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("GBA_RECOMP_BIN") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -94,7 +84,7 @@ fn recomp_bin() -> Result<PathBuf, String> {
 /// builds, the repo root's `gamedb.sqlite`. `None` = none found, in which
 /// case the runtime builds from label files instead.
 #[cfg(not(target_os = "android"))]
-fn gamedb_path() -> Option<PathBuf> {
+pub fn gamedb_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("GBA_RECOMP_GAMEDB") {
         let p = PathBuf::from(p);
         if p.is_file() {
@@ -180,37 +170,6 @@ mod tests {
     }
 }
 
-/// Launch a cartridge in the play runtime. The caller owns the child:
-/// the launcher tracks it and tears it down when the launcher exits.
-/// stdout carries the `--status` lifecycle protocol (building/playing)
-/// and stderr the runtime's diagnostics; both are piped so the launcher
-/// can reflect the session's real state instead of guessing.
-#[cfg(not(target_os = "android"))]
-pub fn launch(rom: &Path, bios: Option<&Path>) -> Result<std::process::Child, String> {
-    let bin = recomp_bin()?;
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.arg("play").arg("--status");
-    // Hand the runtime the gamedb so a first-launch build seeds from its
-    // mapper-grade boundaries (then --ram profiling captures RAM-resident
-    // code) — the 0-interpreter path. Absent, the runtime falls back to
-    // label files beside the image.
-    if let Some(db) = gamedb_path() {
-        cmd.arg("--gamedb").arg(db);
-    }
-    // Pass the resolved BIOS explicitly: play would find it again via the
-    // same shared lookup, but the launcher validated *this* file — the
-    // session must boot what the user was told it would boot.
-    if let Some(b) = bios {
-        cmd.arg("--bios").arg(b);
-    }
-    cmd.arg(rom)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    no_console(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("failed to start {}: {e}", bin.display()))
-}
-
 /// Android: the sanctioned interface is the system document picker (SAF,
 /// ACTION_OPEN_DOCUMENT) — scoped storage forbids raw filesystem browsing.
 /// Delivering the picked URI back to Rust needs onActivityResult, which
@@ -223,13 +182,29 @@ pub fn pick_rom() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "android")]
-pub fn pick_bios() -> Option<PathBuf> {
-    None
+/// Show a folder in the desktop's file manager (`xdg-open` and friends).
+#[cfg(not(target_os = "android"))]
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    no_console(&mut cmd);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {} with {opener}: {e}", dir.display()))
 }
 
-/// Android: no play runtime is built for this target yet.
 #[cfg(target_os = "android")]
-pub fn launch(_rom: &Path, _bios: Option<&Path>) -> Result<std::process::Child, String> {
-    Err("the play runtime is not available on this platform yet".into())
+pub fn open_folder(_dir: &Path) -> Result<(), String> {
+    Err("opening folders is not available on this platform".into())
 }

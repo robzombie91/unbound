@@ -7,7 +7,9 @@
 mod app;
 pub mod assets;
 mod platform;
+mod runtime;
 mod screens;
+mod style;
 mod theme;
 
 pub use app::LauncherApp;
@@ -15,9 +17,9 @@ pub use app::LauncherApp;
 pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("gba-recomp")
-            .with_inner_size([780.0, 540.0])
-            .with_min_inner_size([580.0, 420.0])
+            .with_title("Unbound Launcher")
+            .with_inner_size([1000.0, 720.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_icon(std::sync::Arc::new(assets::app_icon())),
         ..Default::default()
     }
