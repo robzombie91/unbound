@@ -2631,6 +2631,52 @@ fn print_fallback_census() {
     });
 }
 
+// ---- Profiling (RECOMP_PROFILE_SAMPLES=<path>, off by default; runc only) ----
+// A 1 kHz SIGPROF sampler records the interrupted instruction pointer; at exit
+// the raw addresses and /proc/self/maps are written to <path> so they can be
+// resolved offline (addr2line / nm) into native-block, helper and dispatch time.
+const PROF_CAP: usize = 1 << 20;
+static PROF_RIPS: [std::sync::atomic::AtomicU64; PROF_CAP] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PROF_CAP];
+static PROF_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn prof_handler(_sig: i32, _info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    let rip = unsafe { (*(ctx as *mut libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] };
+    let i = PROF_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if i < PROF_CAP {
+        PROF_RIPS[i].store(rip as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn prof_start() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = prof_handler as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigaction(libc::SIGPROF, &sa, std::ptr::null_mut());
+        let tv = libc::itimerval {
+            it_interval: libc::timeval { tv_sec: 0, tv_usec: 1000 },
+            it_value: libc::timeval { tv_sec: 0, tv_usec: 1000 },
+        };
+        libc::setitimer(libc::ITIMER_PROF, &tv, std::ptr::null_mut());
+    }
+}
+
+fn prof_dump(path: &str) {
+    unsafe {
+        let tv: libc::itimerval = std::mem::zeroed();
+        libc::setitimer(libc::ITIMER_PROF, &tv, std::ptr::null_mut());
+    }
+    let n = PROF_N.load(std::sync::atomic::Ordering::Relaxed).min(PROF_CAP);
+    let mut out = String::new();
+    out.push_str(&std::fs::read_to_string("/proc/self/maps").unwrap_or_default());
+    out.push_str("SAMPLES\n");
+    for i in 0..n {
+        out.push_str(&format!("{:x}\n", PROF_RIPS[i].load(std::sync::atomic::Ordering::Relaxed)));
+    }
+    let _ = std::fs::write(path, out);
+}
+
 /// Run a recompiled image: translated blocks where available, interpreter
 /// fallback elsewhere, interrupt machinery at block boundaries.
 fn cmd_runc(args: &[String]) -> Result<(), String> {
@@ -2699,6 +2745,10 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
         .ok()
         .and_then(|v| v.parse().ok());
     let mut cost: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let prof_path = std::env::var("RECOMP_PROFILE_SAMPLES").ok();
+    if prof_path.is_some() {
+        prof_start();
+    }
     while m.bus.frames < frames {
         let before = m.bus.frames;
         if let Some(s) = &input {
@@ -2764,6 +2814,9 @@ fn cmd_runc(args: &[String]) -> Result<(), String> {
             hash ^= b as u64;
             hash = hash.wrapping_mul(0x1_0000_01b3);
         }
+    }
+    if let Some(p) = &prof_path {
+        prof_dump(p);
     }
     println!(
         "frames: {} hash: {hash:016x} native_blocks: {native_blocks} fallback_steps: {fallback_steps}",

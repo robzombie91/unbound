@@ -3221,6 +3221,7 @@ dependencies = [
  "gba-core",
  "gilrs",
  "input-config",
+ "libc",
  "libloading",
  "menu",
  "recomp-core",
