@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Builds pull-request code: read-only token, never write.
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

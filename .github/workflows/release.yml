@@ -3,9 +3,13 @@ name: release
 # Tag a version to cut a release:  git tag v0.2.0 && git push origin v0.2.0
 # Builds the CLI toolkit as portable archives and the launcher as the native
 # desktop artifact for each platform, then attaches them to a GitHub Release.
+#
+# DISABLED: tag trigger — this fork (2026-11-21). The upstream multi-platform
+# release (macOS, Windows, AppImage downloads) must not fire on the Linux
+# launcher's v* tags; linux-release.yml owns tag releases. Manual runs only.
+# Original intent: publish on every v* tag. Re-enable if the fork wants the
+# upstream multi-platform release again (restore: push: tags: ["v*"]).
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       ref:

@@ -1,0 +1,166 @@
+name: linux-release
+
+# Linux launcher + runtime release for this (private) repository.
+#
+#   Release:  git tag v0.1.0-alpha && git push origin v0.1.0-alpha
+#   Dry run:  Actions tab > linux-release > Run workflow (builds, tests,
+#             packages, audits and validates; publishes nothing). Choosing a
+#             tag in "Use workflow from" publishes that tag's release.
+#
+# Triggers are a pushed `v*` tag or a manual run. There is deliberately no
+# pull_request trigger: release builds never run untrusted code, and the
+# only job that can write (publish) never executes anything from the repo.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build, test, package, validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      archive: ${{ steps.pkg.outputs.archive }}
+    steps:
+      # The exact tagged commit (for a tag run, github.sha is the tag's commit).
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = tag ]; then
+            case "$REF_NAME" in v*) ;; *) echo "tag $REF_NAME does not start with v"; exit 1;; esac
+            version="${REF_NAME#v}"
+          else
+            version="0.0.0-dev.${GITHUB_SHA::7}"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$version' is not a version like 1.2.3 or 1.2.3-alpha.1"
+            exit 1
+          fi
+          # alpha, beta and release candidates are pre-releases.
+          if [[ "$version" =~ -(alpha|beta|rc)([.0-9]|$) ]]; then pre=true; else pre=false; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          echo "version $version (prerelease: $pre) from commit $GITHUB_SHA"
+
+      # Build needs only: ALSA headers (cpal), udev headers (gilrs), pkg-config.
+      # The windowing and GL libraries are loaded at run time, not linked.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+
+      - name: Rust toolchain (stable, preinstalled rustup)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      # Build from the lockfile. --remap-path-prefix keeps the runner's
+      # folders out of the binaries (the audit checks for them).
+      - name: Build gba-launcher and recomp
+        env:
+          RUSTFLAGS: >-
+            --remap-path-prefix=${{ github.workspace }}=/src
+            --remap-path-prefix=/home/runner/.cargo=/cargo
+            --remap-path-prefix=/home/runner/.rustup=/rustup
+        run: cargo build --release --locked -p recomp -p gba-launcher
+
+      - name: Test (whole workspace; no ROM, BIOS or save data needed)
+        run: cargo test --release --locked --workspace
+
+      - name: Package
+        id: pkg
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          export BINDIR="$PWD/target/release" OUTDIR="$PWD/dist"
+          archive="$(bash scripts/package-linux-release.sh)"
+          echo "archive=$(basename "$archive")" >> "$GITHUB_OUTPUT"
+          ls -l dist
+
+      - name: Audit release contents
+        env:
+          AUDIT_FORBIDDEN: |
+            /home/runner
+            ${{ github.workspace }}
+        run: bash scripts/audit-release.sh "dist/${{ steps.pkg.outputs.archive }}"
+
+      - name: Validate the archive in a clean directory
+        run: bash scripts/validate-release.sh "dist/${{ steps.pkg.outputs.archive }}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-release
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    # Only for a tag run (pushed tag, or a manual run started from a tag).
+    # A manual run from a branch stops after the build job.
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release and upload its assets; nothing else
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-release
+          path: dist
+
+      - name: Re-verify the checksum of what will be published
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          sha256sum -c ./*.sha256
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes)
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          sum="$(cut -d' ' -f1 "dist/$ARCHIVE.sha256")"
+          notes="Linux x86-64 launcher and matching runtime, built by GitHub Actions from commit ${GITHUB_SHA}.
+
+          SHA-256 of ${ARCHIVE}: ${sum}
+
+          Needs a C compiler named cc to translate the game on first play; no game data is included. See INSTALL.md inside the archive."
+          # Fails (and publishes nothing) if a release for this tag already exists.
+          gh release create "$TAG" "${args[@]}" --notes "$notes" \
+            "dist/$ARCHIVE" "dist/$ARCHIVE.sha256"
