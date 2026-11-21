@@ -291,6 +291,106 @@ impl BuildsReport {
     }
 }
 
+// ---------------------------------------------------------------- cleanup
+
+/// One removable item, exactly as `recomp cache-clean --json` listed it.
+/// The id is opaque: it is passed back unchanged to confirm deletion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanItem {
+    pub id: String,
+    pub kind: String,
+    pub rel: String,
+    pub size: u64,
+    /// Library plus its build record.
+    pub total: u64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanPlan {
+    pub cache: PathBuf,
+    pub keep_logs: u64,
+    /// Why cleanup must not run now (a game or build is active). Empty
+    /// means the runtime found nothing running.
+    pub active: Vec<String>,
+    pub items: Vec<CleanItem>,
+    /// Files the runtime keeps, with its reason.
+    pub protected: Vec<(String, String)>,
+    pub reclaimable: u64,
+    pub warnings: Vec<String>,
+}
+
+impl CleanPlan {
+    pub fn parse(text: &str) -> Result<CleanPlan, String> {
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("unreadable cache-clean output: {e}"))?;
+        if v["schema"].as_u64() != Some(1) || v["action"].as_str() != Some("list") {
+            return Err("this launcher does not understand that recomp's cache-clean output (schema mismatch)".into());
+        }
+        let items = v["candidates"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| CleanItem {
+                        id: s(&c["id"]),
+                        kind: s(&c["kind"]),
+                        rel: s(&c["rel"]),
+                        size: c["size"].as_u64().unwrap_or(0),
+                        total: c["total"].as_u64().unwrap_or(0),
+                        note: s(&c["note"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let protected = v["protected"]
+            .as_array()
+            .map(|a| a.iter().map(|p| (s(&p["rel"]), s(&p["reason"]))).collect())
+            .unwrap_or_default();
+        Ok(CleanPlan {
+            cache: PathBuf::from(s(&v["cache"])),
+            keep_logs: v["keep_logs"].as_u64().unwrap_or(0),
+            active: strings(&v["active"]),
+            items,
+            protected,
+            reclaimable: v["reclaimable"].as_u64().unwrap_or(0),
+            warnings: strings(&v["warnings"]),
+        })
+    }
+}
+
+/// What a confirmed deletion actually did.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CleanResult {
+    pub refused: Option<String>,
+    pub reclaimed: u64,
+    pub deleted: Vec<(String, u64)>,
+    pub failed: Vec<(String, String)>,
+    pub stale: Vec<String>,
+    pub not_attempted: Vec<String>,
+}
+
+impl CleanResult {
+    pub fn parse(text: &str) -> Result<CleanResult, String> {
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("unreadable cache-clean output: {e}"))?;
+        if v["schema"].as_u64() != Some(1) || v["action"].as_str() != Some("delete") {
+            return Err("this launcher does not understand that recomp's cache-clean output (schema mismatch)".into());
+        }
+        let arr = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        Ok(CleanResult {
+            refused: opt_s(&v["refused"]),
+            reclaimed: v["reclaimed"].as_u64().unwrap_or(0),
+            deleted: arr("deleted").iter().map(|d| (s(&d["id"]), d["size"].as_u64().unwrap_or(0))).collect(),
+            failed: arr("failed").iter().map(|d| (s(&d["id"]), s(&d["error"]))).collect(),
+            stale: strings(&v["stale"]),
+            not_attempted: strings(&v["not_attempted"]),
+        })
+    }
+
+    /// Friendly name of an item id (`kind|rel|...`).
+    pub fn label(id: &str) -> &str {
+        id.split('|').nth(1).unwrap_or(id)
+    }
+}
+
 // ---------------------------------------------------------------- jobs
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,6 +570,48 @@ impl Runtime {
             ));
         }
         BuildsReport::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// What `recomp cache-clean` says is safe to remove (read-only).
+    pub fn clean_list(&self, rom: Option<&Path>) -> Result<CleanPlan, String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("cache-clean").arg("--json").args(self.common());
+        if let Some(r) = rom {
+            cmd.arg(r);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} cache-clean failed: {}",
+                self.bin.display(),
+                String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message")
+            ));
+        }
+        CleanPlan::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Ask the runtime to delete exactly these confirmed ids. The runtime
+    /// re-scans and re-validates each one; the answer says what happened.
+    /// A non-zero exit still carries a JSON report (refused or partial).
+    pub fn clean_delete(&self, rom: Option<&Path>, ids: &[String]) -> Result<CleanResult, String> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("cache-clean").arg("--delete").arg("--json").args(self.common());
+        for id in ids {
+            cmd.arg("--id").arg(id);
+        }
+        if let Some(r) = rom {
+            cmd.arg(r);
+        }
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", self.bin.display()))?;
+        CleanResult::parse(&String::from_utf8_lossy(&out.stdout)).map_err(|e| {
+            format!("{e}; {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("no message"))
+        })
     }
 
     pub fn spawn(
@@ -693,5 +835,24 @@ mod tests {
         assert!(!alive, "grandchild must die with the group");
         assert!(matches!(evs.last(), Some(Event::Exited { success: false, .. })));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_cleanup_plan_and_result() {
+        let list = r#"{"schema":1,"action":"list","cache":"/k","keep_logs":5,"active":[],"candidates":[
+{"id":"obsolete_library|t7/a.so|2|3","kind":"obsolete_library","rel":"t7/a.so","size":2,"total":9,"note":"n"}],
+"protected":[{"rel":"t8/s.so","reason":"selected"}],"reclaimable":9,"warnings":[]}"#;
+        let p = CleanPlan::parse(list).unwrap();
+        assert_eq!((p.items.len(), p.reclaimable, p.active.len()), (1, 9, 0));
+        assert_eq!(p.items[0].id, "obsolete_library|t7/a.so|2|3");
+        assert_eq!(p.protected[0].1, "selected");
+        assert!(CleanPlan::parse(r#"{"schema":1,"action":"delete"}"#).is_err());
+        assert!(CleanPlan::parse(r#"{"schema":2,"action":"list"}"#).is_err());
+        let r = CleanResult::parse(r#"{"schema":1,"action":"delete","refused":"a game or build is active","reclaimed":0,
+"deleted":[],"failed":[{"id":"x|y|1|1","error":"denied"}],"stale":["s"],"not_attempted":[]}"#).unwrap();
+        assert_eq!(r.refused.as_deref(), Some("a game or build is active"));
+        assert_eq!(r.failed[0].1, "denied");
+        assert_eq!(CleanResult::label("x|t8/a.so|1|1"), "t8/a.so");
+        assert!(CleanResult::parse("not json").is_err());
     }
 }

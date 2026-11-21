@@ -5,19 +5,21 @@
 //! All facts come from `recomp builds --json` (the runtime owns the cache
 //! key and the build records); all work is a child `recomp prepare`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Ui};
 
-use crate::runtime::{BuildEntry, BuildsReport, JobKind};
+use crate::runtime::{BuildEntry, BuildsReport, CleanPlan, CleanResult, JobKind};
 use crate::savestore;
 use crate::screens::home::{known_title, HomeScreen, Outcome, Phase};
 use crate::style::{self, Tone, MUTED};
 use crate::platform;
 
-type Pending = Receiver<Result<BuildsReport, String>>;
+type Pending = Receiver<(Result<BuildsReport, String>, Result<CleanPlan, String>)>;
+type Deleting = Receiver<Result<CleanResult, String>>;
 
 pub struct BuildsScreen {
     report: Option<Result<BuildsReport, String>>,
@@ -29,6 +31,13 @@ pub struct BuildsScreen {
     errors_only: bool,
     old_log: Option<(PathBuf, String)>,
     notice: Option<String>,
+    /// The runtime's cleanup list (read-only; nothing is removed by loading it).
+    clean: Option<Result<CleanPlan, String>>,
+    /// Ids the user ticked. Empty at every start: cleanup is opt-in.
+    ticked: HashSet<String>,
+    confirming: bool,
+    deleting: Option<Deleting>,
+    clean_result: Option<Result<CleanResult, String>>,
 }
 
 fn not_recorded(ui: &mut Ui, key: &str) {
@@ -87,6 +96,11 @@ impl BuildsScreen {
             errors_only: false,
             old_log: None,
             notice: None,
+            clean: None,
+            ticked: HashSet::new(),
+            confirming: false,
+            deleting: None,
+            clean_result: None,
         }
     }
 
@@ -98,7 +112,7 @@ impl BuildsScreen {
         let rom = self.for_rom.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(rt.builds(rom.as_deref()));
+            let _ = tx.send((rt.builds(rom.as_deref()), rt.clean_list(rom.as_deref())));
             ctx.request_repaint();
         });
         self.rx = Some(rx);
@@ -106,9 +120,30 @@ impl BuildsScreen {
 
     pub fn ui(&mut self, ui: &mut Ui, home: &mut HomeScreen) {
         if let Some(rx) = &self.rx {
-            if let Ok(r) = rx.try_recv() {
+            if let Ok((r, c)) = rx.try_recv() {
                 self.report = Some(r);
+                // Only items the runtime still lists can stay ticked.
+                if let Ok(plan) = &c {
+                    let live: HashSet<&String> = plan.items.iter().map(|i| &i.id).collect();
+                    self.ticked.retain(|id| live.contains(id));
+                    if self.ticked.is_empty() {
+                        self.confirming = false;
+                    }
+                } else {
+                    self.ticked.clear();
+                    self.confirming = false;
+                }
+                self.clean = Some(c);
                 self.rx = None;
+            }
+        }
+        if let Some(rx) = &self.deleting {
+            if let Ok(r) = rx.try_recv() {
+                self.clean_result = Some(r);
+                self.deleting = None;
+                self.ticked.clear();
+                self.confirming = false;
+                self.refreshed = None; // re-scan the cache now
             }
         }
         let busy = home.job_view().busy;
@@ -130,6 +165,7 @@ impl BuildsScreen {
         self.list_card(ui, home);
         self.logs_card(ui);
         self.storage_card(ui);
+        self.clean_card(ui, home);
         self.explain_card(ui);
         if let Some(n) = &self.notice {
             ui.colored_label(style::ERR, n);
@@ -491,12 +527,210 @@ impl BuildsScreen {
             style::kv(ui, "Obsolete or superseded", style::human_size(r.usage.obsolete));
             style::kv(ui, "Whole cache", style::human_size(r.usage.total));
             ui.label(
-                RichText::new("Cleanup of regenerable files is not available yet; nothing here deletes anything.")
+                RichText::new("Nothing is deleted unless you tick items in Cleanup below and confirm.")
                     .size(12.0)
                     .color(MUTED),
             );
         });
         ui.add_space(2.0);
+    }
+
+    // ------------------------------------------------------------ cleanup
+
+    fn clean_card(&mut self, ui: &mut Ui, home: &HomeScreen) {
+        let job_busy = home.job_view().busy || home.game_running();
+        let working = self.deleting.is_some();
+        let mut ask_delete: Option<Vec<String>> = None;
+        style::card(ui, "Cleanup", |ui| {
+            ui.label(
+                RichText::new(
+                    "Removes only files the runtime can regenerate. The runtime lists what is safe and re-checks every \
+                     item right before deleting it. Your ROMs, saves, backups, BIOS, recorded labels, IWRAM snapshots \
+                     and settings are never listed and never touched.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+            ui.label(
+                RichText::new(
+                    "Old libraries are not kept builds. The runtime already deletes older translation-revision folders by itself \
+                     whenever the game starts or a build runs, and older label-set libraries of the same game when a build starts. \
+                     Cleanup here only does that when you choose, and also offers leftovers and old logs.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+            let plan = match &self.clean {
+                None => {
+                    ui.label(RichText::new("Asking the runtime\u{2026}").color(MUTED));
+                    return;
+                }
+                Some(Err(e)) => {
+                    ui.colored_label(style::ERR, format!("Cleanup is unavailable: {e}"));
+                    return;
+                }
+                Some(Ok(p)) => p.clone(),
+            };
+            let blocked = if job_busy {
+                Some("a game or build started from this launcher is running".to_string())
+            } else if !plan.active.is_empty() {
+                Some(format!("the runtime sees activity: {}", plan.active.join("; ")))
+            } else {
+                None
+            };
+            if let Some(b) = &blocked {
+                ui.horizontal(|ui| {
+                    style::badge(ui, "disabled", Tone::Warn);
+                    ui.label(RichText::new(format!("Cleanup is off while {b}.")).size(13.0));
+                });
+            }
+            if plan.items.is_empty() {
+                ui.label(RichText::new("Nothing to clean: no obsolete or superseded libraries, leftovers or old logs.").color(MUTED));
+            }
+            let groups = [
+                ("obsolete_library", "Obsolete libraries", "older translation revision; this runtime cannot load them"),
+                ("superseded_library", "Superseded libraries", "same game, older label set; play can never load them again"),
+                ("intermediate", "Abandoned build intermediates", "compiler files left by an interrupted build"),
+                ("orphan_meta", "Orphan build records", "records whose library is gone"),
+                ("build_log", "Old build logs", ""),
+            ];
+            for (kind, title, hint) in groups {
+                let items: Vec<_> = plan.items.iter().filter(|i| i.kind == kind).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                ui.add_space(4.0);
+                let sum: u64 = items.iter().map(|i| i.total).sum();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{title} ({})", items.len())).strong());
+                    ui.label(RichText::new(style::human_size(sum)).size(12.5).color(MUTED));
+                    let hint = if kind == "build_log" {
+                        format!("older than the newest {} saved logs", plan.keep_logs)
+                    } else {
+                        hint.to_string()
+                    };
+                    ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                });
+                for it in items {
+                    ui.horizontal(|ui| {
+                        let mut on = self.ticked.contains(&it.id);
+                        let enabled = blocked.is_none() && !working;
+                        if ui.add_enabled(enabled, egui::Checkbox::without_text(&mut on)).changed() {
+                            if on {
+                                self.ticked.insert(it.id.clone());
+                            } else {
+                                self.ticked.remove(&it.id);
+                            }
+                            self.confirming = false;
+                        }
+                        ui.label(RichText::new(&it.rel).monospace().size(11.5));
+                        ui.label(RichText::new(style::human_size(it.total)).size(12.0).color(MUTED));
+                    });
+                }
+            }
+            let chosen: Vec<&crate::runtime::CleanItem> = plan.items.iter().filter(|i| self.ticked.contains(&i.id)).collect();
+            let bytes: u64 = chosen.iter().map(|i| i.total).sum();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !chosen.is_empty() || !plan.items.is_empty() {
+                    let all = blocked.is_none() && !working && !plan.items.is_empty();
+                    if style::secondary_button(ui, "Tick all", all).clicked() {
+                        self.ticked = plan.items.iter().map(|i| i.id.clone()).collect();
+                        self.confirming = false;
+                    }
+                    if style::secondary_button(ui, "Untick all", !self.ticked.is_empty() && !working).clicked() {
+                        self.ticked.clear();
+                        self.confirming = false;
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} ticked, {} would be reclaimed (of {} removable)",
+                        chosen.len(),
+                        style::human_size(bytes),
+                        style::human_size(plan.reclaimable)
+                    ))
+                    .size(13.0),
+                );
+            });
+            if self.confirming && !chosen.is_empty() && blocked.is_none() {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    style::ERR,
+                    format!(
+                        "Permanently delete {} files totalling {}? They are regenerated by the next build; this cannot be undone.",
+                        chosen.len(),
+                        style::human_size(bytes)
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if style::primary_button(ui, "Delete now", !working).clicked() {
+                        ask_delete = Some(chosen.iter().map(|i| i.id.clone()).collect());
+                    }
+                    if style::secondary_button(ui, "Cancel", !working).clicked() {
+                        self.confirming = false;
+                    }
+                });
+            } else if style::secondary_button(ui, "Delete ticked\u{2026}", !chosen.is_empty() && blocked.is_none() && !working).clicked() {
+                self.confirming = true;
+            }
+            if working {
+                ui.label(RichText::new("Deleting and re-checking each item\u{2026}").color(MUTED));
+            }
+            if !plan.protected.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!("Kept by the runtime ({})", plan.protected.len())).size(13.0))
+                    .id_salt("clean-protected")
+                    .show(ui, |ui| {
+                        for (rel, why) in &plan.protected {
+                            ui.label(RichText::new(format!("{rel}  \u{2014}  {why}")).size(11.5).color(MUTED));
+                        }
+                    });
+            }
+            match &self.clean_result {
+                None => {}
+                Some(Err(e)) => {
+                    ui.add_space(4.0);
+                    ui.colored_label(style::ERR, format!("Cleanup failed: {e}"));
+                }
+                Some(Ok(r)) => {
+                    ui.add_space(4.0);
+                    if let Some(why) = &r.refused {
+                        ui.colored_label(style::ERR, format!("Refused, nothing was deleted: {why}"));
+                    } else {
+                        let all_ok = r.failed.is_empty() && r.stale.is_empty() && r.not_attempted.is_empty();
+                        let msg = format!("Deleted {} items, reclaimed {}.", r.deleted.len(), style::human_size(r.reclaimed));
+                        if all_ok {
+                            ui.label(RichText::new(msg).color(style::OK));
+                        } else {
+                            ui.colored_label(style::ERR, format!("{msg} Some items were not deleted:"));
+                        }
+                    }
+                    for (id, e) in &r.failed {
+                        ui.colored_label(style::ERR, format!("  failed: {} \u{2014} {e}", CleanResult::label(id)));
+                    }
+                    for id in &r.stale {
+                        ui.label(RichText::new(format!("  skipped (changed or gone since the list was made): {}", CleanResult::label(id))).size(12.0).color(MUTED));
+                    }
+                    for id in &r.not_attempted {
+                        ui.label(RichText::new(format!("  not attempted: {}", CleanResult::label(id))).size(12.0).color(MUTED));
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+        if let Some(ids) = ask_delete {
+            let (tx, rx) = channel();
+            let rt = home.runtime();
+            let rom = home.rom_path().map(PathBuf::from);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(rt.clean_delete(rom.as_deref(), &ids));
+                ctx.request_repaint();
+            });
+            self.deleting = Some(rx);
+            self.clean_result = None;
+        }
     }
 
     fn explain_card(&mut self, ui: &mut Ui) {
