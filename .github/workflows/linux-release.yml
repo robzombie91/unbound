@@ -2,17 +2,10 @@ name: linux-release
 
 # Linux launcher + runtime release for this (private) repository.
 #
-#   Release:  git tag v0.1.0-alpha && git push origin v0.1.0-alpha
-#   Dry run:  Actions tab > linux-release > Run workflow (builds, tests,
-#             packages, audits and validates; publishes nothing). Choosing a
-#             tag in "Use workflow from" publishes that tag's release.
-#
-# Triggers are a pushed `v*` tag or a manual run. There is deliberately no
-# pull_request trigger: release builds never run untrusted code, and the
-# only job that can write (publish) never executes anything from the repo.
+# Deprecated: use "fish scripts/release.fish VERSION [--publish]" locally.
+# Automatic tag-triggered releases are intentionally disabled; keep manual
+# dispatch available for future CI troubleshooting only.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions: {}
