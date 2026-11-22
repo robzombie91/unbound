@@ -32,6 +32,13 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    # Keep compiler flags identical for release build and release-profile tests.
+    # Cargo fingerprints include RUSTFLAGS; mismatched flags rebuild dependencies.
+    env:
+      RUSTFLAGS: >-
+        --remap-path-prefix=${{ github.workspace }}=/src
+        --remap-path-prefix=/home/runner/.cargo=/cargo
+        --remap-path-prefix=/home/runner/.rustup=/rustup
     outputs:
       version: ${{ steps.ver.outputs.version }}
       prerelease: ${{ steps.ver.outputs.prerelease }}
@@ -82,11 +89,6 @@ jobs:
       # Build from the lockfile. --remap-path-prefix keeps the runner's
       # folders out of the binaries (the audit checks for them).
       - name: Build gba-launcher and recomp
-        env:
-          RUSTFLAGS: >-
-            --remap-path-prefix=${{ github.workspace }}=/src
-            --remap-path-prefix=/home/runner/.cargo=/cargo
-            --remap-path-prefix=/home/runner/.rustup=/rustup
         run: cargo build --release --locked -p recomp -p gba-launcher
 
       - name: Test (whole workspace; no ROM, BIOS or save data needed)
