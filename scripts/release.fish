@@ -17,9 +17,9 @@ if test (count $argv) -ne 1
     exit 2
 end
 
-set -l version $argv[1]
-if not string match -rq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' -- $version
-    echo "release: invalid version: $version" >&2
+set -l release_version $argv[1]
+if not string match -rq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' -- $release_version
+    echo "release: invalid version: $release_version" >&2
     exit 2
 end
 
@@ -47,7 +47,7 @@ if test (count $dirty) -gt 0
     exit 1
 end
 
-set -l tag "v$version"
+set -l tag "v$release_version"
 set -l commit (git rev-parse HEAD)
 set -l remote_repo robzombie91/unbound
 set -l origin (git remote get-url origin)
@@ -93,10 +93,20 @@ cargo test --locked --workspace
 or exit 1
 
 echo 'Building optimized release binaries...'
+# Remap machine-specific paths in the binaries; the release audit refuses
+# packages containing local home or checkout paths. Cargo fingerprints include
+# RUSTFLAGS, so this may require one clean release-profile compilation.
+set -l cargo_home (path resolve "$HOME/.cargo")
+set -l rustup_home (path resolve "$HOME/.rustup")
+set -lx RUSTFLAGS (string join ' ' -- \
+    "--remap-path-prefix=$repo_dir=/src" \
+    "--remap-path-prefix=$cargo_home=/cargo" \
+    "--remap-path-prefix=$rustup_home=/rustup" \
+    "--remap-path-prefix=$HOME=/build-home")
 cargo build --release --locked -p recomp -p gba-launcher
 or exit 1
 
-set -lx VERSION $version
+set -lx VERSION $release_version
 set -lx BINDIR "$repo_dir/target/release"
 set -lx OUTDIR "$repo_dir/dist"
 set -lx AUDIT_FORBIDDEN (string join \n -- "$HOME" "$repo_dir")
@@ -116,7 +126,7 @@ or exit 1
 echo "Validated release archive: $archive"
 if not set -q _flag_publish
     echo 'Local dry run complete. Nothing was tagged, pushed or published.'
-    echo "To publish this exact commit, run: fish scripts/release.fish $version --publish"
+    echo "To publish this exact commit, run: fish scripts/release.fish $release_version --publish"
     exit 0
 end
 
@@ -132,7 +142,7 @@ end
 
 set -l notes "Linux x86-64 launcher and matching runtime, built locally from commit $commit. No game data included. Requires a C compiler named cc; see INSTALL.md inside the archive."
 set -l options --repo "$remote_repo" --verify-tag --title "$tag" --notes "$notes"
-if string match -q '*-*' -- "$version"
+if string match -q '*-*' -- "$release_version"
     set -a options --prerelease
 end
 echo 'Publishing validated archive and checksum...'
