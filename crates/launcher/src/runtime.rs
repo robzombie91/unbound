@@ -798,16 +798,29 @@ mod tests {
     #[test]
     fn cancel_stops_the_whole_process_group() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("gbal-cancel-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Use a fresh directory for each invocation: PID-only paths can collide
+        // with leftovers from an earlier test process (PID reuse).
+        let dir = std::env::temp_dir().join(format!(
+            "gbal-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
         let pidfile = dir.join("grandchild.pid");
         let fake = dir.join("fake-recomp");
+        let staged = dir.join("fake-recomp.staging");
+        // Publish a closed script via rename before trying to exec it, avoiding
+        // ETXTBSY if a writable staging handle is still being released.
         std::fs::write(
-            &fake,
+            &staged,
             format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho 'STATUS building 5 working'\nwait\n", pidfile.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, &fake).unwrap();
         let rt = Runtime::new(fake, None);
         let mut job = rt.spawn(JobKind::Build { rebuild: false }, Path::new("/x.gba"), None).unwrap();
         let mut evs = Vec::new();
